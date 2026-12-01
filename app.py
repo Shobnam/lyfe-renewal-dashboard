@@ -484,6 +484,18 @@ cc, devices, vitals = build_components(current); hc, _, _ = build_components(his
 try: model = train_logistic(history, hc)
 except Exception as e: st.error("Logistic model training failed"); st.exception(e); st.stop()
 
+# Historical prediction vs actual comparison.
+history_outcome = renewal_outcome(history)
+history_known_mask = history_outcome.isin([0, 1])
+prediction_actual = history.loc[history_known_mask].copy().reset_index(drop=True)
+prediction_actual_components = hc.loc[history_known_mask].copy().reset_index(drop=True)
+if not prediction_actual.empty:
+    prediction_actual["Predicted Score"] = predict(prediction_actual, prediction_actual_components, model).clip(0, 100).round(1)
+    prediction_actual["Predicted Probability"] = possibility(prediction_actual["Predicted Score"])
+    prediction_actual["Predicted Outcome"] = np.where(prediction_actual["Predicted Score"] >= 50, "RENEWED", "NOT RENEWED")
+    prediction_actual["Actual Outcome"] = np.where(history_outcome.loc[history_known_mask].reset_index(drop=True).eq(1), "RENEWED", "NOT RENEWED")
+    prediction_actual["Prediction Result"] = np.where(prediction_actual["Predicted Outcome"].eq(prediction_actual["Actual Outcome"]), "CORRECT", "MISS")
+
 base = weighted_score(cc, MANUAL_WEIGHTS); gap = first_numeric(current, ["Days Since Last Completed Call", "Days Since Last Completed Call at Plan End"])
 if gap.isna().all() and "Last Completed Call Date" in current.columns: gap = (pd.Timestamp.today().normalize() - pd.to_datetime(current["Last Completed Call Date"], errors="coerce").dt.normalize()).dt.days
 gap = gap.clip(lower=0); cp = pd.Series(0., index=current.index); cp[gap.between(31, 60)] = 2; cp[gap.between(61, 90)] = 5; cp[gap > 90] = 8; cp[gap.isna()] = 10
@@ -512,7 +524,7 @@ if q: filtered = filtered[filtered.get("Identifier", "").astype(str).str.lower()
 
 m = st.columns(6); m[0].metric("Call List", len(filtered)); m[1].metric("High", int(filtered["Final Renewal Possibility"].eq("HIGH").sum())); m[2].metric("Moderate", int(filtered["Final Renewal Possibility"].eq("MODERATE").sum())); m[3].metric("Low", int(filtered["Final Renewal Possibility"].eq("LOW").sum())); m[4].metric("Escalation", int(filtered["Escalation Status"].eq("Escalation").sum())); m[5].metric("No Escalation", int(filtered["Escalation Status"].eq("No Escalation").sum()))
 
-t1, t2, t3, t4, t5, t6 = st.tabs(["📞 Renewal Call List", "⏳ Reason Pending", "👤 Patient Drill-down", "🧠 Logistic Model", "📊 Component Scores", "✉️ Email Report"])
+t1, t2, t3, t4, t5, t6, t7 = st.tabs(["📞 Renewal Call List", "⏳ Reason Pending", "👤 Patient Drill-down", "🧠 Logistic Model", "🎯 Prediction vs Actual", "📊 Component Scores", "✉️ Email Report"])
 with t1:
     st.dataframe(filtered.sort_values("Final Renewal Score", ascending=False), use_container_width=True, hide_index=True, height=620)
     st.download_button("Download CSV", filtered.drop(columns=["_Patient_Key"], errors="ignore").to_csv(index=False).encode("utf-8-sig"), "renewal_call_list.csv")
@@ -631,9 +643,37 @@ with t4:
     m4.metric("Renewed Precision", f"{model['precision']:.1f}%")
     st.dataframe(coef, use_container_width=True, hide_index=True)
 with t5:
-    cv = cc.round(1); cv.insert(0, "Identifier", current.get("Identifier", pd.Series("", index=current.index))); cv.insert(1, "Patient Name", current.get("Patient Name", pd.Series("", index=current.index))); st.dataframe(cv, use_container_width=True, hide_index=True)
+    st.subheader("🎯 Prediction vs Actual")
+    st.caption("Historical patients with a known actual renewal outcome are compared with the logistic model prediction.")
+    if prediction_actual.empty:
+        st.info("No historical rows with a known actual outcome were found.")
+    else:
+        total_actual = len(prediction_actual)
+        correct_count = int(prediction_actual["Prediction Result"].eq("CORRECT").sum())
+        overall_score = correct_count / total_actual * 100 if total_actual else 0.0
+        high_rows = prediction_actual["Predicted Probability"].eq("HIGH")
+        high_total = int(high_rows.sum())
+        high_renewed = int((high_rows & prediction_actual["Actual Outcome"].eq("RENEWED")).sum())
+        high_success = high_renewed / high_total * 100 if high_total else 0.0
+        low_rows = prediction_actual["Predicted Probability"].eq("LOW")
+        low_total = int(low_rows.sum())
+        low_not_renewed = int((low_rows & prediction_actual["Actual Outcome"].eq("NOT RENEWED")).sum())
+        low_success = low_not_renewed / low_total * 100 if low_total else 0.0
+        p1, p2, p3, p4, p5 = st.columns(5)
+        p1.metric("Overall Prediction Score", f"{overall_score:.1f}%")
+        p2.metric("Actual Outcomes", total_actual)
+        p3.metric("Correct Predictions", correct_count)
+        p4.metric("High → Renewed", f"{high_success:.1f}%", help=f"{high_renewed} of {high_total} HIGH predictions actually renewed")
+        p5.metric("Low → Not Renewed", f"{low_success:.1f}%", help=f"{low_not_renewed} of {low_total} LOW predictions were actually not renewed")
+        display_columns = [col for col in ["Identifier", "Patient Name", "Predicted Score", "Predicted Probability", "Predicted Outcome", "Actual Outcome", "Prediction Result"] if col in prediction_actual.columns]
+        comparison_view = prediction_actual[display_columns].sort_values(["Prediction Result", "Predicted Score"], ascending=[True, False])
+        st.dataframe(comparison_view, use_container_width=True, hide_index=True, height=620)
+        st.download_button("📥 Download Prediction vs Actual CSV", comparison_view.to_csv(index=False).encode("utf-8-sig"), "prediction_vs_actual.csv", "text/csv", use_container_width=True)
 
 with t6:
+    cv = cc.round(1); cv.insert(0, "Identifier", current.get("Identifier", pd.Series("", index=current.index))); cv.insert(1, "Patient Name", current.get("Patient Name", pd.Series("", index=current.index))); st.dataframe(cv, use_container_width=True, hide_index=True)
+
+with t7:
     st.subheader("✉️ Send Renewal Intelligence Report")
     renewed_count = int((~notrenewed).sum())
     try: active_reason_form_url = st.session_state.get("reason_form_link") or st.secrets.get("REASON_FORM_URL", DEFAULT_REASON_FORM_URL)
