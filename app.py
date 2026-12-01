@@ -648,27 +648,55 @@ with t5:
     if prediction_actual.empty:
         st.info("No historical rows with a known actual outcome were found.")
     else:
-        total_actual = len(prediction_actual)
-        correct_count = int(prediction_actual["Prediction Result"].eq("CORRECT").sum())
-        overall_score = correct_count / total_actual * 100 if total_actual else 0.0
-        high_rows = prediction_actual["Predicted Probability"].eq("HIGH")
-        high_total = int(high_rows.sum())
-        high_renewed = int((high_rows & prediction_actual["Actual Outcome"].eq("RENEWED")).sum())
-        high_success = high_renewed / high_total * 100 if high_total else 0.0
-        low_rows = prediction_actual["Predicted Probability"].eq("LOW")
-        low_total = int(low_rows.sum())
-        low_not_renewed = int((low_rows & prediction_actual["Actual Outcome"].eq("NOT RENEWED")).sum())
-        low_success = low_not_renewed / low_total * 100 if low_total else 0.0
-        p1, p2, p3, p4, p5 = st.columns(5)
-        p1.metric("Overall Prediction Score", f"{overall_score:.1f}%")
-        p2.metric("Actual Outcomes", total_actual)
-        p3.metric("Correct Predictions", correct_count)
-        p4.metric("High → Renewed", f"{high_success:.1f}%", help=f"{high_renewed} of {high_total} HIGH predictions actually renewed")
-        p5.metric("Low → Not Renewed", f"{low_success:.1f}%", help=f"{low_not_renewed} of {low_total} LOW predictions were actually not renewed")
-        display_columns = [col for col in ["Identifier", "Patient Name", "Predicted Score", "Predicted Probability", "Predicted Outcome", "Actual Outcome", "Prediction Result"] if col in prediction_actual.columns]
-        comparison_view = prediction_actual[display_columns].sort_values(["Prediction Result", "Predicted Score"], ascending=[True, False])
-        st.dataframe(comparison_view, use_container_width=True, hide_index=True, height=620)
-        st.download_button("📥 Download Prediction vs Actual CSV", comparison_view.to_csv(index=False).encode("utf-8-sig"), "prediction_vs_actual.csv", "text/csv", use_container_width=True)
+        prediction_view = prediction_actual.copy()
+        if "Actual Renewal Date" in prediction_view.columns:
+            prediction_view["Actual Renewal Date"] = pd.to_datetime(prediction_view["Actual Renewal Date"], errors="coerce")
+            valid_dates = prediction_view["Actual Renewal Date"].dropna()
+            if not valid_dates.empty:
+                f1, f2 = st.columns(2)
+                min_date = valid_dates.min().date()
+                max_date = valid_dates.max().date()
+                start_date = f1.date_input("From Actual Renewal Date", value=min_date, min_value=min_date, max_value=max_date, key="prediction_from_date")
+                end_date = f2.date_input("To Actual Renewal Date", value=max_date, min_value=min_date, max_value=max_date, key="prediction_to_date")
+                if start_date > end_date:
+                    st.warning("From date cannot be after To date.")
+                    prediction_view = prediction_view.iloc[0:0]
+                else:
+                    date_only = prediction_view["Actual Renewal Date"].dt.date
+                    prediction_view = prediction_view[date_only.between(start_date, end_date)].copy()
+            else:
+                st.info("Actual Renewal Date is available as a column, but no valid dates were found.")
+        else:
+            st.info("Actual Renewal Date column is not available, so date filtering cannot be applied.")
+
+        if prediction_view.empty:
+            st.info("No prediction vs actual records found for the selected date range.")
+        else:
+            total_actual = len(prediction_view)
+            correct_count = int(prediction_view["Prediction Result"].eq("CORRECT").sum())
+            overall_score = correct_count / total_actual * 100 if total_actual else 0.0
+            high_rows = prediction_view["Predicted Probability"].eq("HIGH")
+            high_total = int(high_rows.sum())
+            high_renewed = int((high_rows & prediction_view["Actual Outcome"].eq("RENEWED")).sum())
+            high_success = high_renewed / high_total * 100 if high_total else 0.0
+            low_rows = prediction_view["Predicted Probability"].eq("LOW")
+            low_total = int(low_rows.sum())
+            low_not_renewed = int((low_rows & prediction_view["Actual Outcome"].eq("NOT RENEWED")).sum())
+            low_success = low_not_renewed / low_total * 100 if low_total else 0.0
+            renewed_count_actual = int(prediction_view["Actual Outcome"].eq("RENEWED").sum())
+
+            p1, p2, p3, p4, p5, p6 = st.columns(6)
+            p1.metric("Overall Prediction Score", f"{overall_score:.1f}%")
+            p2.metric("Actual Outcomes", total_actual)
+            p3.metric("Actually Renewed", renewed_count_actual)
+            p4.metric("Correct Predictions", correct_count)
+            p5.metric("High → Renewed", f"{high_success:.1f}%", help=f"{high_renewed} of {high_total} HIGH predictions actually renewed")
+            p6.metric("Low → Not Renewed", f"{low_success:.1f}%", help=f"{low_not_renewed} of {low_total} LOW predictions were actually not renewed")
+
+            display_columns = [col for col in ["Identifier", "Patient Name", "Actual Renewal Date", "Predicted Score", "Predicted Probability", "Predicted Outcome", "Actual Outcome", "Prediction Result"] if col in prediction_view.columns]
+            comparison_view = prediction_view[display_columns].sort_values(["Prediction Result", "Predicted Score"], ascending=[True, False])
+            st.dataframe(comparison_view, use_container_width=True, hide_index=True, height=620)
+            st.download_button("📥 Download Prediction vs Actual CSV", comparison_view.to_csv(index=False).encode("utf-8-sig"), "prediction_vs_actual.csv", "text/csv", use_container_width=True)
 
 with t6:
     cv = cc.round(1); cv.insert(0, "Identifier", current.get("Identifier", pd.Series("", index=current.index))); cv.insert(1, "Patient Name", current.get("Patient Name", pd.Series("", index=current.index))); st.dataframe(cv, use_container_width=True, hide_index=True)
