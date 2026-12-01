@@ -536,11 +536,12 @@ with t3:
         st.markdown(f"**Positive Highlights:** {row.get('Positive Highlights', '')}")
         st.markdown(f"**Risk Factors:** {row.get('Risk Factors', '')}")
         st.info(f"💬 **Suggested Renewal Pitch:** {row.get('Suggested Renewal Pitch', '')}")
-        st.markdown("### 📋 Patient context")
+        plan_name = str(row.get("Current Plan Name", "") or "").strip()
+        st.markdown(f"### 📋 Patient context | {plan_name}" if plan_name else "### 📋 Patient context")
         detail_sections = {
             "📅 Plan & Renewal": [
                 "Source", "Email", "Caller", "Caller Role", "HC Name", "LCM Name",
-                "Current Plan Name", "Current Plan Duration", "Current Plan Price",
+                "Current Plan Name", "Current Plan Duration",
                 "Subscription Start Date", "Subscription End Date", "Days Remaining",
                 "Days to / Since Plan Expiry", "Renewal Status", "Actual Renewal Date",
                 "Next Plan Name", "Next Plan Start Date", "Next Plan End Date",
