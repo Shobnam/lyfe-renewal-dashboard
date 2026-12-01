@@ -33,7 +33,7 @@ DEFAULT_REPORT_SENDER = "shobnambegum@lupindigitalhealth.com"
 DEFAULT_REPORT_RECIPIENTS = "operationsteam@lupindigitalhealth.com"
 DEFAULT_REPORT_BCC = "shobnambegum@lupindigitalhealth.com"
 DEFAULT_REASON_FORM_URL = "https://forms.cloud.microsoft/Pages/ResponsePage.aspx?id=RHkqmy7ptk2euJiamGJvnSQaDfF4EXtJikgdnif6C3FUQkQyUlNIMU5RWjVJOFRNSUw2QzlBMTBSSC4u"
-DATE_COLUMNS = ["Subscription Start Date", "Subscription End Date", "Actual Renewal Date", "Next Plan Start Date", "Next Plan End Date", "Renewal Call 1 Date", "Renewal Call 2 Date", "Renewal Call 3 Date", "Last Renewal Call Date", "Last Completed Renewal Call Date", "Last Completed Call Date", "Initial Active Weight Date", "Latest Active Weight Date", "Initial SBP Date", "Current SBP Date", "Initial LDL Date", "Current LDL Date", "Initial HbA1c Date", "Current HbA1c Date", "Latest NPS Date"]
+DATE_COLUMNS = ["Subscription Start Date", "Subscription End Date", "Actual Renewal Date", "Renewal Invoice Date", "Next Plan Start Date", "Next Plan End Date", "Renewal Call 1 Date", "Renewal Call 2 Date", "Renewal Call 3 Date", "Last Renewal Call Date", "Last Completed Renewal Call Date", "Last Completed Call Date", "Initial Active Weight Date", "Latest Active Weight Date", "Initial SBP Date", "Current SBP Date", "Initial LDL Date", "Current LDL Date", "Initial HbA1c Date", "Current HbA1c Date", "Latest NPS Date"]
 
 
 def clean_df(df):
@@ -484,7 +484,6 @@ cc, devices, vitals = build_components(current); hc, _, _ = build_components(his
 try: model = train_logistic(history, hc)
 except Exception as e: st.error("Logistic model training failed"); st.exception(e); st.stop()
 
-# Historical prediction vs actual comparison.
 history_outcome = renewal_outcome(history)
 history_known_mask = history_outcome.isin([0, 1])
 prediction_actual = history.loc[history_known_mask].copy().reset_index(drop=True)
@@ -644,75 +643,52 @@ with t4:
     st.dataframe(coef, use_container_width=True, hide_index=True)
 with t5:
     st.subheader("🎯 Prediction vs Actual")
-    st.caption("Historical patients with a known actual renewal outcome are compared with the logistic model prediction.")
+    st.caption("Use Renewal Invoice Date to validate actual renewals. NOT RENEWED rows remain part of overall model performance.")
     if prediction_actual.empty:
         st.info("No historical rows with a known actual outcome were found.")
     else:
         prediction_view = prediction_actual.copy()
-        if "Next Plan Start Date" in prediction_view.columns:
-            prediction_view["Next Plan Start Date"] = pd.to_datetime(
-                prediction_view["Next Plan Start Date"], errors="coerce"
-            )
-            valid_dates = prediction_view["Next Plan Start Date"].dropna()
+        renewed_view = prediction_view[prediction_view["Actual Outcome"].eq("RENEWED")].copy()
+        if "Renewal Invoice Date" in renewed_view.columns:
+            renewed_view["Renewal Invoice Date"] = pd.to_datetime(renewed_view["Renewal Invoice Date"], errors="coerce")
+            valid_dates = renewed_view["Renewal Invoice Date"].dropna()
             if not valid_dates.empty:
                 f1, f2 = st.columns(2)
-                min_date = valid_dates.min().date()
-                max_date = valid_dates.max().date()
-                start_date = f1.date_input(
-                    "From Renewal Date",
-                    value=min_date,
-                    min_value=min_date,
-                    max_value=max_date,
-                    key="prediction_from_date",
-                )
-                end_date = f2.date_input(
-                    "To Renewal Date",
-                    value=max_date,
-                    min_value=min_date,
-                    max_value=max_date,
-                    key="prediction_to_date",
-                )
+                min_date, max_date = valid_dates.min().date(), valid_dates.max().date()
+                start_date = f1.date_input("From Renewal Invoice Date", value=min_date, min_value=min_date, max_value=max_date, key="prediction_from_invoice_date")
+                end_date = f2.date_input("To Renewal Invoice Date", value=max_date, min_value=min_date, max_value=max_date, key="prediction_to_invoice_date")
                 if start_date > end_date:
                     st.warning("From date cannot be after To date.")
-                    prediction_view = prediction_view.iloc[0:0]
+                    renewed_view = renewed_view.iloc[0:0]
                 else:
-                    date_only = prediction_view["Next Plan Start Date"].dt.date
-                    prediction_view = prediction_view[
-                        date_only.between(start_date, end_date)
-                    ].copy()
+                    invoice_dates = renewed_view["Renewal Invoice Date"].dt.date
+                    renewed_view = renewed_view[invoice_dates.between(start_date, end_date)].copy()
             else:
-                st.info("Next Plan Start Date is available, but no valid renewal dates were found.")
+                st.info("No valid Renewal Invoice Date values were found for renewed patients.")
         else:
-            st.info("Next Plan Start Date column is not available, so date filtering cannot be applied.")
+            st.info("Renewal Invoice Date column is not available in the historical sheet.")
 
-        if prediction_view.empty:
-            st.info("No prediction vs actual records found for the selected date range.")
-        else:
-            total_actual = len(prediction_view)
-            correct_count = int(prediction_view["Prediction Result"].eq("CORRECT").sum())
-            overall_score = correct_count / total_actual * 100 if total_actual else 0.0
-            high_rows = prediction_view["Predicted Probability"].eq("HIGH")
-            high_total = int(high_rows.sum())
-            high_renewed = int((high_rows & prediction_view["Actual Outcome"].eq("RENEWED")).sum())
-            high_success = high_renewed / high_total * 100 if high_total else 0.0
-            low_rows = prediction_view["Predicted Probability"].eq("LOW")
-            low_total = int(low_rows.sum())
-            low_not_renewed = int((low_rows & prediction_view["Actual Outcome"].eq("NOT RENEWED")).sum())
-            low_success = low_not_renewed / low_total * 100 if low_total else 0.0
-            renewed_count_actual = int(prediction_view["Actual Outcome"].eq("RENEWED").sum())
-
-            p1, p2, p3, p4, p5, p6 = st.columns(6)
-            p1.metric("Overall Prediction Score", f"{overall_score:.1f}%")
-            p2.metric("Actual Outcomes", total_actual)
-            p3.metric("Actually Renewed", renewed_count_actual)
-            p4.metric("Correct Predictions", correct_count)
-            p5.metric("High → Renewed", f"{high_success:.1f}%", help=f"{high_renewed} of {high_total} HIGH predictions actually renewed")
-            p6.metric("Low → Not Renewed", f"{low_success:.1f}%", help=f"{low_not_renewed} of {low_total} LOW predictions were actually not renewed")
-
-            display_columns = [col for col in ["Identifier", "Patient Name", "Next Plan Start Date", "Predicted Score", "Predicted Probability", "Predicted Outcome", "Actual Outcome", "Prediction Result"] if col in prediction_view.columns]
-            comparison_view = prediction_view[display_columns].sort_values(["Prediction Result", "Predicted Score"], ascending=[True, False])
-            st.dataframe(comparison_view, use_container_width=True, hide_index=True, height=620)
-            st.download_button("📥 Download Prediction vs Actual CSV", comparison_view.to_csv(index=False).encode("utf-8-sig"), "prediction_vs_actual.csv", "text/csv", use_container_width=True)
+        total_actual = len(prediction_view)
+        correct_count = int(prediction_view["Prediction Result"].eq("CORRECT").sum())
+        overall_score = correct_count / total_actual * 100 if total_actual else 0.0
+        actually_renewed = len(renewed_view)
+        high_renewed = int(renewed_view["Predicted Probability"].eq("HIGH").sum()) if not renewed_view.empty else 0
+        moderate_renewed = int(renewed_view["Predicted Probability"].eq("MODERATE").sum()) if not renewed_view.empty else 0
+        low_renewed = int(renewed_view["Predicted Probability"].eq("LOW").sum()) if not renewed_view.empty else 0
+        success_renewed = int(renewed_view["Predicted Outcome"].eq("RENEWED").sum()) if not renewed_view.empty else 0
+        renewal_success = success_renewed / actually_renewed * 100 if actually_renewed else 0.0
+        p1, p2, p3, p4, p5, p6 = st.columns(6)
+        p1.metric("Overall Prediction Score", f"{overall_score:.1f}%")
+        p2.metric("Actual Outcomes", total_actual)
+        p3.metric("Renewed in Date Range", actually_renewed)
+        p4.metric("High", high_renewed)
+        p5.metric("Moderate", moderate_renewed)
+        p6.metric("Low", low_renewed)
+        st.metric("Renewed Predicted ≥50", f"{renewal_success:.1f}%", help=f"{success_renewed} of {actually_renewed} actual renewals were predicted as renewed")
+        display_columns = [col for col in ["Identifier", "Patient Name", "Renewal Invoice Date", "Predicted Score", "Predicted Probability", "Predicted Outcome", "Actual Outcome", "Prediction Result"] if col in renewed_view.columns]
+        comparison_view = renewed_view[display_columns].sort_values("Predicted Score", ascending=False) if not renewed_view.empty else renewed_view[display_columns]
+        st.dataframe(comparison_view, use_container_width=True, hide_index=True, height=620)
+        st.download_button("📥 Download Prediction vs Actual CSV", comparison_view.to_csv(index=False).encode("utf-8-sig"), "prediction_vs_actual.csv", "text/csv", use_container_width=True)
 
 with t6:
     cv = cc.round(1); cv.insert(0, "Identifier", current.get("Identifier", pd.Series("", index=current.index))); cv.insert(1, "Patient Name", current.get("Patient Name", pd.Series("", index=current.index))); st.dataframe(cv, use_container_width=True, hide_index=True)
