@@ -649,25 +649,41 @@ with t5:
         st.info("No historical rows with a known actual outcome were found.")
     else:
         prediction_view = prediction_actual.copy()
-        if "Actual Renewal Date" in prediction_view.columns:
-            prediction_view["Actual Renewal Date"] = pd.to_datetime(prediction_view["Actual Renewal Date"], errors="coerce")
-            valid_dates = prediction_view["Actual Renewal Date"].dropna()
+        if "Next Plan Start Date" in prediction_view.columns:
+            prediction_view["Next Plan Start Date"] = pd.to_datetime(
+                prediction_view["Next Plan Start Date"], errors="coerce"
+            )
+            valid_dates = prediction_view["Next Plan Start Date"].dropna()
             if not valid_dates.empty:
                 f1, f2 = st.columns(2)
                 min_date = valid_dates.min().date()
                 max_date = valid_dates.max().date()
-                start_date = f1.date_input("From Actual Renewal Date", value=min_date, min_value=min_date, max_value=max_date, key="prediction_from_date")
-                end_date = f2.date_input("To Actual Renewal Date", value=max_date, min_value=min_date, max_value=max_date, key="prediction_to_date")
+                start_date = f1.date_input(
+                    "From Renewal Date",
+                    value=min_date,
+                    min_value=min_date,
+                    max_value=max_date,
+                    key="prediction_from_date",
+                )
+                end_date = f2.date_input(
+                    "To Renewal Date",
+                    value=max_date,
+                    min_value=min_date,
+                    max_value=max_date,
+                    key="prediction_to_date",
+                )
                 if start_date > end_date:
                     st.warning("From date cannot be after To date.")
                     prediction_view = prediction_view.iloc[0:0]
                 else:
-                    date_only = prediction_view["Actual Renewal Date"].dt.date
-                    prediction_view = prediction_view[date_only.between(start_date, end_date)].copy()
+                    date_only = prediction_view["Next Plan Start Date"].dt.date
+                    prediction_view = prediction_view[
+                        date_only.between(start_date, end_date)
+                    ].copy()
             else:
-                st.info("Actual Renewal Date is available as a column, but no valid dates were found.")
+                st.info("Next Plan Start Date is available, but no valid renewal dates were found.")
         else:
-            st.info("Actual Renewal Date column is not available, so date filtering cannot be applied.")
+            st.info("Next Plan Start Date column is not available, so date filtering cannot be applied.")
 
         if prediction_view.empty:
             st.info("No prediction vs actual records found for the selected date range.")
@@ -693,7 +709,7 @@ with t5:
             p5.metric("High → Renewed", f"{high_success:.1f}%", help=f"{high_renewed} of {high_total} HIGH predictions actually renewed")
             p6.metric("Low → Not Renewed", f"{low_success:.1f}%", help=f"{low_not_renewed} of {low_total} LOW predictions were actually not renewed")
 
-            display_columns = [col for col in ["Identifier", "Patient Name", "Actual Renewal Date", "Predicted Score", "Predicted Probability", "Predicted Outcome", "Actual Outcome", "Prediction Result"] if col in prediction_view.columns]
+            display_columns = [col for col in ["Identifier", "Patient Name", "Next Plan Start Date", "Predicted Score", "Predicted Probability", "Predicted Outcome", "Actual Outcome", "Prediction Result"] if col in prediction_view.columns]
             comparison_view = prediction_view[display_columns].sort_values(["Prediction Result", "Predicted Score"], ascending=[True, False])
             st.dataframe(comparison_view, use_container_width=True, hide_index=True, height=620)
             st.download_button("📥 Download Prediction vs Actual CSV", comparison_view.to_csv(index=False).encode("utf-8-sig"), "prediction_vs_actual.csv", "text/csv", use_container_width=True)
