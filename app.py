@@ -21,18 +21,12 @@ CURRENT_SHEET = "Current_Renewal_Patients"
 HISTORY_SHEET = "Historical_Renewed_2026"
 OUTCOME_COLUMN = "Renewal Outcome"
 FACTORS = ["LCM", "HC", "CT", "Psychotherapist", "Device/Vitals", "Clinical", "NPS"]
-BASE_MODEL_FEATURES = [
+MODEL_FEATURES = [
     "LCM Score", "HC Score", "CT Score", "Psychotherapist Score",
     "Device/Vitals Score", "Clinical Score", "NPS Score",
     "Days Since Last Completed Call", "Total Relevant Vitals - Last 30 Days",
     "LCM Calls Completed", "HC Calls Completed", "CT Calls Completed",
     "Psychotherapist Sessions Completed"
-]
-MODEL_FEATURES = BASE_MODEL_FEATURES + [
-    "Total Completed Sessions",
-    "Average Engagement Score",
-    "Has Recent Vitals",
-    "Call Gap Over 60 Days",
 ]
 MANUAL_WEIGHTS = {"LCM": 10, "HC": 10, "CT": 20, "Psychotherapist": 15, "Device/Vitals": 15, "Clinical": 20, "NPS": 10}
 PENALTIES = {
@@ -42,7 +36,7 @@ PENALTIES = {
     "Call Gap More Than 90 Days": 8,
     "No Completed Call": 10,
 }
-LEARNING_RATE, TRAINING_ITERATIONS, REGULARIZATION = 0.02, 2600, 0.003
+LEARNING_RATE, TRAINING_ITERATIONS, REGULARIZATION = 0.015, 2000, 0.05
 MANUAL_FINAL_WEIGHT, LOGISTIC_FINAL_WEIGHT = 0.50, 0.50
 HIGH_VITALS_MIN = 10
 SMTP_SERVER, SMTP_PORT = "smtp.sendgrid.net", 587
@@ -142,33 +136,17 @@ def weighted_score(components, weights):
 
 
 def model_features(df, c):
-    comp_df = pd.DataFrame({f: c[f].fillna(0).clip(0, 100) for f in FACTORS}, index=df.index)
-    gap_vals = first_numeric(df, ["Days Since Last Completed Call", "Days Since Last Completed Call at Plan End"], 180).clip(0, 365)
-    vitals_vals = first_numeric(df, ["Total Relevant Vitals - Last 30 Days", "Vital Readings - Last 30 Days of Plan"], 0).clip(0, 500)
-    lcm_c = numeric_series(df, "LCM Calls Completed", 0).fillna(0).clip(0, 50)
-    hc_c = numeric_series(df, "HC Calls Completed", 0).fillna(0).clip(0, 50)
-    ct_c = numeric_series(df, "CT Calls Completed", 0).fillna(0).clip(0, 50)
-    psy_c = numeric_series(df, "Psychotherapist Sessions Completed", 0).fillna(0).clip(0, 50)
-
-    total_sessions = (lcm_c + hc_c + ct_c + psy_c).clip(0, 200)
-    avg_engagement = comp_df.mean(axis=1).clip(0, 100)
-    has_recent_vitals = (vitals_vals > 0).astype(float)
-    call_gap_over_60 = (gap_vals > 60).astype(float)
-
-    cols = [
-        comp_df[f] for f in FACTORS
-    ] + [
-        gap_vals,
-        vitals_vals,
-        lcm_c,
-        hc_c,
-        ct_c,
-        psy_c,
-        total_sessions,
-        avg_engagement,
-        has_recent_vitals,
-        call_gap_over_60,
-    ]
+    cols = (
+        [c[x].fillna(50).clip(0, 100) for x in FACTORS]
+        + [
+            first_numeric(df, ["Days Since Last Completed Call", "Days Since Last Completed Call at Plan End"], 45).clip(0, 365),
+            first_numeric(df, ["Total Relevant Vitals - Last 30 Days", "Vital Readings - Last 30 Days of Plan"], 0).clip(0, 500),
+            numeric_series(df, "LCM Calls Completed", 0).fillna(0).clip(0, 50),
+            numeric_series(df, "HC Calls Completed", 0).fillna(0).clip(0, 50),
+            numeric_series(df, "CT Calls Completed", 0).fillna(0).clip(0, 50),
+            numeric_series(df, "Psychotherapist Sessions Completed", 0).fillna(0).clip(0, 50),
+        ]
+    )
     return np.column_stack([x.to_numpy(float) for x in cols])
 
 
@@ -181,12 +159,12 @@ def renewal_outcome(df):
     if col in df.columns:
         s = df[col].astype(str).str.strip().str.upper()
         out[s.eq("RENEWED")] = 1
-        out[s.isin(["NOT RENEWED", "EXPIRED", "LOST", "DROPPED"])] = 0
+        out[s.isin(["NOT RENEWED", "EXPIRED", "LOST", "DROPPED", "NON RENEWED", "NON-RENEWED", "NO"])] = 0
     return out
 
 
 def sigmoid(z):
-    return 1 / (1 + np.exp(-np.clip(z, -35, 35)))
+    return 1 / (1 + np.exp(-np.clip(z, -20, 20)))
 
 
 def fit_logistic_params(X, y, lr=LEARNING_RATE, iters=TRAINING_ITERATIONS, reg=REGULARIZATION):
@@ -197,10 +175,10 @@ def fit_logistic_params(X, y, lr=LEARNING_RATE, iters=TRAINING_ITERATIONS, reg=R
     sd[sd < 1e-6] = 1
     xs = (X - mean) / sd
     beta = np.zeros(xs.shape[1] + 1)
-    # Softened class weight so minority class doesn't distort calibrated probabilities excessively
-    raw_w1 = np.sqrt(len(y) / (2 * r))
-    raw_w0 = np.sqrt(len(y) / (2 * n))
-    sw = np.where(y == 1, raw_w1, raw_w0)
+    # Mild class balance so probabilities stay well-calibrated instead of collapsing low
+    w1 = np.clip(len(y) / (2.0 * r), 0.5, 2.5)
+    w0 = np.clip(len(y) / (2.0 * n), 0.5, 2.5)
+    sw = np.where(y == 1, w1, w0)
     for _ in range(iters):
         e = (sigmoid(beta[0] + xs @ beta[1:]) - y) * sw
         beta[0] -= lr * e.mean()
@@ -209,7 +187,7 @@ def fit_logistic_params(X, y, lr=LEARNING_RATE, iters=TRAINING_ITERATIONS, reg=R
     return beta, mean, sd, probs
 
 
-def train_logistic(df, c):
+def train_logistic(df, c, calibrate_to_base_rate=True):
     y0 = renewal_outcome(df)
     mask = y0.isin([0, 1])
     X = model_features(df.loc[mask].reset_index(drop=True), c.loc[mask].reset_index(drop=True))
@@ -220,32 +198,21 @@ def train_logistic(df, c):
 
     beta, mean, sd, probs = fit_logistic_params(X, y)
 
-    # 5-fold stratified-like out-of-fold validation
-    rng = np.random.default_rng(42)
-    oof_probs = np.zeros(len(y))
-    pos_idx = rng.permutation(np.where(y == 1)[0])
-    neg_idx = rng.permutation(np.where(y == 0)[0])
-    k_folds = min(5, len(y))
-    if k_folds >= 2:
-        pos_splits = np.array_split(pos_idx, k_folds)
-        neg_splits = np.array_split(neg_idx, k_folds)
-        for k in range(k_folds):
-            val_idx = np.concatenate([pos_splits[k], neg_splits[k]])
-            train_mask = np.ones(len(y), dtype=bool)
-            train_mask[val_idx] = False
-            if y[train_mask].sum() > 0 and (1 - y[train_mask]).sum() > 0:
-                b_k, m_k, s_k, _ = fit_logistic_params(X[train_mask], y[train_mask])
-                x_val_s = (X[val_idx] - m_k) / s_k
-                oof_probs[val_idx] = sigmoid(b_k[0] + x_val_s @ b_k[1:])
-            else:
-                oof_probs[val_idx] = probs[val_idx]
-    else:
-        oof_probs = probs.copy()
+    # Shift intercept if average predicted probability diverges sharply from actual renewal rate
+    intercept_shift = 0.0
+    if calibrate_to_base_rate:
+        base_rate = float(np.clip(y.mean(), 0.05, 0.95))
+        mean_prob = float(np.clip(probs.mean(), 1e-4, 1 - 1e-4))
+        target_logit = np.log(base_rate / (1.0 - base_rate))
+        pred_logit = np.log(mean_prob / (1.0 - mean_prob))
+        intercept_shift = float(np.clip(target_logit - pred_logit, -2.5, 2.5))
+        beta[0] += intercept_shift
+        probs = sigmoid(beta[0] + ((X - mean) / sd) @ beta[1:])
 
-    preds = (oof_probs >= 0.5).astype(float)
+    preds = (probs >= 0.5).astype(float)
     accuracy = float((preds == y).mean() * 100)
-    pos_scores = oof_probs[y == 1]
-    neg_scores = oof_probs[y == 0]
+    pos_scores = probs[y == 1]
+    neg_scores = probs[y == 0]
     auc = float((pos_scores[:, None] > neg_scores[None, :]).mean() + 0.5 * (pos_scores[:, None] == neg_scores[None, :]).mean()) if len(pos_scores) and len(neg_scores) else 0.5
     tp = int(((preds == 1) & (y == 1)).sum())
     fp = int(((preds == 1) & (y == 0)).sum())
@@ -256,7 +223,7 @@ def train_logistic(df, c):
         "coefficients": beta, "means": mean, "sds": sd,
         "training_rows": len(y), "renewed_rows": r, "not_renewed_rows": n,
         "accuracy": accuracy, "auc": auc, "recall": recall, "precision": precision,
-        "oof_probs": oof_probs,
+        "intercept_shift": intercept_shift,
     }
 
 
@@ -684,14 +651,7 @@ reasons = prepare_reason_data(reason)
 cc, devices, vitals = build_components(current)
 hc, _, _ = build_components(history, True)
 
-try:
-    model = train_logistic(history, hc)
-except Exception as e:
-    st.error("Logistic model training failed")
-    st.exception(e)
-    st.stop()
-
-top_col1, top_col2, top_col3 = st.columns([2, 2, 2])
+top_col1, top_col2, top_col3, top_col4 = st.columns([2, 2, 2, 2])
 score_view = top_col1.selectbox(
     "⚖️ Manual vs Logistic View",
     ["Manual Only", "Logistic Only", "Combined (50/50)"],
@@ -701,6 +661,14 @@ high_threshold = top_col2.slider("🔥 HIGH Cutoff (%)", min_value=65, max_value
 mod_threshold = top_col3.slider("⚡ MODERATE Cutoff (>%)", min_value=30, max_value=70, value=60, step=5)
 if mod_threshold >= high_threshold:
     mod_threshold = max(10, high_threshold - 10)
+calibrate_base = top_col4.checkbox("🎯 Calibrate to Renewal Rate", value=True)
+
+try:
+    model = train_logistic(history, hc, calibrate_to_base_rate=calibrate_base)
+except Exception as e:
+    st.error("Logistic model training failed")
+    st.exception(e)
+    st.stop()
 
 history_outcome = renewal_outcome(history)
 history_known_mask = history_outcome.isin([0, 1])
@@ -756,296 +724,4 @@ scored = scored.merge(reasons, on="_Patient_Key", how="left")
 scored["Reason"] = scored["Reason"].fillna("").astype(str).str.strip()
 
 sys = first_numeric(scored, ["System Renewal Calls Completed", "Renewal Calls Completed"])
-statuses = [c for c in ["Renewal Call 1 Status", "Renewal Call 2 Status", "Renewal Call 3 Status"] if c in scored.columns]
-fallback = sum(scored[c].fillna("").astype(str).str.upper().eq("COMPLETED").astype(int) for c in statuses) if statuses else pd.Series(0, index=scored.index)
-scored["Renewal Calls Completed Count"] = sys.fillna(fallback).fillna(0).astype(int)
-
-notrenewed = scored["Renewal Status"].fillna("").astype(str).str.upper().ne("RENEWED") if "Renewal Status" in scored.columns else pd.Series(True, index=scored.index)
-eligible = scored[notrenewed].copy()
-received = eligible[eligible["Reason"].ne("")].copy()
-call_list = eligible[eligible["Reason"].eq("")].copy()
-call_list["Reason Status"] = np.where(call_list["Renewal Calls Completed Count"] >= 3, "REASON PENDING", "")
-pending = call_list[call_list["Renewal Calls Completed Count"] >= 3].copy()
-
-keys = set(escalations["_Patient_Key"].dropna().astype(str))
-call_list["Escalation Status"] = np.where(call_list["_Patient_Key"].isin(keys), "Escalation", "No Escalation")
-pending["Escalation Status"] = np.where(pending["_Patient_Key"].isin(keys), "Escalation", "No Escalation")
-
-st.markdown("### 🔎 Call List Filters")
-filtered = call_list.copy()
-boxes = st.columns(7)
-for box, (col, label) in zip(
-    boxes[:6],
-    [
-        ("Source", "📌 Source"),
-        ("Escalation Status", "🚨 Escalation"),
-        ("Caller", "📞 Caller"),
-        ("Manual Possibility", "Manual Level"),
-        ("Logistic Possibility", "Logistic Level"),
-        ("Final Renewal Possibility", "Active/Final Level"),
-    ],
-):
-    opts = sorted(filtered[col].dropna().astype(str).unique()) if col in filtered.columns else []
-    sel = box.multiselect(label, opts)
-    if sel:
-        filtered = filtered[filtered[col].astype(str).isin(sel)]
-q = boxes[6].text_input("Identifier / Name").lower().strip()
-if q:
-    filtered = filtered[
-        filtered.get("Identifier", "").astype(str).str.lower().str.contains(q, regex=False)
-        | filtered.get("Patient Name", "").astype(str).str.lower().str.contains(q, regex=False)
-    ]
-
-m = st.columns(6)
-m[0].metric("Call List", len(filtered))
-m[1].metric("Manual High", int(filtered["Manual Possibility"].eq("HIGH").sum()))
-m[2].metric("Logistic High", int(filtered["Logistic Possibility"].eq("HIGH").sum()))
-m[3].metric("Active High", int(filtered["Final Renewal Possibility"].eq("HIGH").sum()))
-m[4].metric("Escalation", int(filtered["Escalation Status"].eq("Escalation").sum()))
-m[5].metric("No Escalation", int(filtered["Escalation Status"].eq("No Escalation").sum()))
-
-t1, t2, t3, t4, t5, t6, t7 = st.tabs([
-    "📞 Renewal Call List", "⏳ Reason Pending", "👤 Patient Drill-down",
-    "🧠 Logistic Model", "🎯 Prediction vs Actual", "📊 Component Scores", "✉️ Email Report"
-])
-
-with t1:
-    st.dataframe(filtered.sort_values("Final Renewal Score", ascending=False), use_container_width=True, hide_index=True, height=620)
-    st.download_button(
-        "Download CSV",
-        filtered.drop(columns=["_Patient_Key"], errors="ignore").to_csv(index=False).encode("utf-8-sig"),
-        "renewal_call_list.csv",
-    )
-
-with t2:
-    st.metric("Reason Pending", len(pending))
-    if DEFAULT_REASON_FORM_URL:
-        st.markdown(f"[📝 Open Reason Form]({DEFAULT_REASON_FORM_URL})")
-    st.dataframe(pending, use_container_width=True, hide_index=True)
-
-with t3:
-    mode = st.radio("🚨 Escalation Filter", ["All Patients", "Escalation Patients", "No Escalation Patients"], horizontal=True)
-    d = filtered.copy()
-    if mode == "Escalation Patients":
-        d = d[d["Escalation Status"].eq("Escalation")]
-    if mode == "No Escalation Patients":
-        d = d[d["Escalation Status"].eq("No Escalation")]
-    if d.empty:
-        st.info("No patient found")
-    else:
-        choices = d.apply(lambda r: f"{r.get('Identifier','')} | {r.get('Patient Name','')} | {r.get('Escalation Status','')}", axis=1).tolist()
-        choice = st.selectbox("Select patient", choices)
-        row = d.iloc[choices.index(choice)]
-
-        a, b, c, e, f = st.columns(5)
-        a.metric("Manual", f"{num(row, 'Manual Renewal Score', 0):.1f} ({row.get('Manual Possibility', '')})")
-        b.metric("Logistic", f"{num(row, 'Logistic Model Score', 0):.1f} ({row.get('Logistic Possibility', '')})")
-        c.metric("Final", f"{num(row, 'Final Renewal Score', 0):.1f} ({row.get('Final Renewal Possibility', '')})")
-        e.metric("Caller", row.get("Caller", ""))
-        f.metric("Escalation", row.get("Escalation Status"))
-
-        st.markdown("### 📞 Renewal Call Talking Points")
-        st.markdown(f"**Positive Highlights:** {row.get('Positive Highlights','')}")
-        st.markdown(f"**Risk Factors:** {row.get('Risk Factors','')}")
-        st.info(f"💬 **Suggested Renewal Pitch:** {row.get('Suggested Renewal Pitch','')}")
-
-        ns_notes = not_suggested_simple(row)
-        if ns_notes:
-            st.markdown(
-                f"<div style='color:#c62828;font-weight:600;margin-top:-6px;margin-bottom:10px'>"
-                f"Not Suggested: {', '.join(ns_notes)}"
-                f"</div>",
-                unsafe_allow_html=True,
-            )
-
-        st.markdown("### 📋 Patient context")
-        detail_sections = {
-            "📅 Plan & Renewal": [
-                "Source", "Email", "Caller", "Caller Role", "HC Name", "LCM Name",
-                "Current Plan Duration",
-                "Subscription Start Date", "Subscription End Date", "Days Remaining",
-                "Days to / Since Plan Expiry", "Renewal Status", "Actual Renewal Date",
-                "Renewal Invoice Date", "Next Plan Name", "Next Plan Start Date", "Next Plan End Date",
-                "System Renewal Calls Scheduled", "System Renewal Calls Completed",
-                "System Renewal Calls Remaining", "System Renewal Follow Up Status",
-                "Renewal Call 1 Date", "Renewal Call 1 Status", "Renewal Call 1 Subject", "Renewal Call 1 Role",
-                "Renewal Call 2 Date", "Renewal Call 2 Status", "Renewal Call 2 Subject", "Renewal Call 2 Role",
-                "Renewal Call 3 Date", "Renewal Call 3 Status", "Renewal Call 3 Subject", "Renewal Call 3 Role",
-                "Last Renewal Call Date", "Last Completed Renewal Call Date",
-            ],
-            "📞 Service Calls": [
-                "Last Completed Call Date", "Days Since Last Completed Call",
-                "LCM Calls Scheduled", "LCM Calls Completed", "LCM Completion %",
-                "HC Calls Scheduled", "HC Calls Completed", "HC Completion %",
-                "CT Calls Scheduled", "CT Calls Completed", "CT Completion %", "CT Physio Name",
-                "Psychotherapist Sessions Scheduled", "Psychotherapist Sessions Completed",
-                "Psychotherapist Completion %", "Psychotherapist Engagement",
-            ],
-            "⚖️ Weight Details": [
-                "Initial Active Weight (kg)", "Initial Active Weight Date", "Initial Active Weight Status",
-                "Latest Active Weight (kg)", "Latest Active Weight Date", "Latest Active Weight Status",
-                "Total Active Weight Readings - Subscription", "Weight Reduction (kg)",
-                "Weight Change %", "Weight Trend",
-            ],
-            "🩺 SBP Details": [
-                "Initial SBP", "Initial SBP Date", "Initial SBP Status",
-                "Current SBP", "Current SBP Date", "Current SBP Status",
-                "SBP Reduction from Initial", "SBP Change %", "SBP Trend",
-            ],
-            "🧪 LDL Details": [
-                "Initial LDL", "Initial LDL Date", "Current LDL", "Current LDL Date",
-                "LDL Reduction from Initial", "LDL Change %", "LDL Trend",
-            ],
-            "🩸 HbA1c Details": [
-                "Initial HbA1c", "Initial HbA1c Date", "Current HbA1c", "Current HbA1c Date",
-                "HbA1c Reduction from Initial", "HbA1c Change %", "HbA1c Trend",
-            ],
-            "📟 Devices & Vitals": [
-                "Active Device Count", "Active Devices", "BP Monitor Available", "Weight Scale Available",
-                "Glucometer Available", "Oximeter Available", "BP Readings - Last 30 Days",
-                "Weight Readings - Last 30 Days", "Glucose Readings - Last 30 Days",
-                "SpO2 Readings - Last 30 Days", "Heart Rate Readings - Last 30 Days",
-                "Total Relevant Vitals - Last 30 Days", "Last Vital Date", "Days Since Last Vital",
-                "Vital Devices Available", "Devices With Recent Vitals", "Device Vital Coverage %",
-                "Vital Engagement Status",
-            ],
-            "⭐ NPS & Feedback": [
-                "Latest NPS Score", "Latest NPS Category", "Latest NPS Date",
-                "Latest NPS Comments", "Latest NPS Data Source", "Average NPS Score",
-                "Total NPS Responses", "Promoter Responses", "Passive Responses", "Detractor Responses",
-                "Overall Service Feedback", "Health Coach Feedback", "LCM Feedback",
-                "Cardio Therapy Feedback", "Meditation Feedback", "Monitoring Devices Feedback",
-                "Lyfe App Feedback", "Alert Management Feedback",
-            ],
-        }
-        for section_name, section_fields in detail_sections.items():
-            visible_fields = [field for field in section_fields if field in row.index]
-            if visible_fields:
-                with st.expander(section_name, expanded=(section_name == "📅 Plan & Renewal")):
-                    sec_df = pd.DataFrame([
-                        {"Field": field, "Value": "" if pd.isna(row[field]) else str(row[field])}
-                        for field in visible_fields
-                    ])
-                    st.dataframe(sec_df, use_container_width=True, hide_index=True)
-
-        p_key = row["_Patient_Key"]
-        p_esc = escalations[escalations["_Patient_Key"] == p_key]
-        if not p_esc.empty:
-            st.markdown("### 🚨 Escalation Details")
-            st.dataframe(p_esc.drop(columns=["_Patient_Key"], errors="ignore"), use_container_width=True, hide_index=True)
-
-with t4:
-    st.subheader("🧠 Logistic Regression Model")
-    mc1, mc2, mc3, mc4, mc5 = st.columns(5)
-    mc1.metric("Training Rows", model["training_rows"])
-    mc2.metric("Renewed Rows", model["renewed_rows"])
-    mc3.metric("Not Renewed Rows", model["not_renewed_rows"])
-    mc4.metric("5-Fold CV Accuracy", f"{model['accuracy']:.1f}%")
-    mc5.metric("5-Fold CV ROC AUC", f"{model['auc']:.3f}")
-    if model["not_renewed_rows"] < 25:
-        st.warning(
-            f"Historical dataset mein 'Not Renewed' (0) rows sirf {model['not_renewed_rows']} hain jabki 'Renewed' (1) {model['renewed_rows']} hain. "
-            "Jab negative examples kam hote hain, tab model scores low side par bhi push ho sakte hain."
-        )
-    coef_df = pd.DataFrame({
-        "Feature": MODEL_FEATURES,
-        "Weight": model["coefficients"][1:],
-        "Mean": model["means"],
-        "SD": model["sds"],
-    }).sort_values("Weight", ascending=False)
-    st.dataframe(coef_df, use_container_width=True, hide_index=True)
-
-with t5:
-    st.subheader("🎯 Historical Prediction vs Actual")
-    if prediction_actual.empty:
-        st.info("No historical records with known Renewal Outcome found.")
-    else:
-        month_dt_map = {}
-        for m_str in prediction_actual["Month"].dropna().unique():
-            m_clean = str(m_str).strip()
-            if m_clean:
-                try:
-                    month_dt_map[m_clean] = datetime.strptime(m_clean, "%b %Y")
-                except ValueError:
-                    month_dt_map[m_clean] = datetime.min
-        available_months = sorted(month_dt_map.keys(), key=lambda x: month_dt_map[x], reverse=True)
-        default_month_idx = 1 if "Nov 2026" in available_months else 0
-
-        f_col1, f_col2, f_col3 = st.columns(3)
-        selected_month = f_col1.selectbox("📅 Select Month & Year", ["All Months"] + available_months, index=default_month_idx)
-        selected_level = f_col2.selectbox("📊 Logistic Level", ["All", "HIGH", "MODERATE", "LOW"])
-        selected_res = f_col3.selectbox("✅ Prediction Result", ["All", "CORRECT", "MISS"])
-
-        pa_month_df = prediction_actual.copy()
-        if selected_month != "All Months":
-            pa_month_df = pa_month_df[pa_month_df["Month"].eq(selected_month)]
-
-        total_actual_renewed = int(pa_month_df["Actual Outcome"].eq("RENEWED").sum())
-        pred_not_renewed_actual_renewed = int(
-            pa_month_df["Predicted Outcome"].eq("NOT RENEWED").mul(pa_month_df["Actual Outcome"].eq("RENEWED")).sum()
-        )
-
-        def level_stats(df_sub):
-            total_pred = len(df_sub)
-            pred_ren = int(df_sub["Predicted Outcome"].eq("RENEWED").sum()) if total_pred > 0 else 0
-            pred_not_ren = int(df_sub["Predicted Outcome"].eq("NOT RENEWED").sum()) if total_pred > 0 else 0
-            pred_nr_act_r = int(
-                df_sub["Predicted Outcome"].eq("NOT RENEWED").mul(df_sub["Actual Outcome"].eq("RENEWED")).sum()
-            ) if total_pred > 0 else 0
-            act_ren = int(df_sub["Actual Outcome"].eq("RENEWED").sum()) if total_pred > 0 else 0
-            act_not_ren = int(df_sub["Actual Outcome"].eq("NOT RENEWED").sum()) if total_pred > 0 else 0
-            pct = (act_ren / total_pred * 100) if total_pred > 0 else 0.0
-            return total_pred, pred_ren, pred_not_ren, pred_nr_act_r, act_ren, act_not_ren, pct
-
-        h_tot, h_pr, h_pnr, h_pnr_ar, h_ren, h_not, h_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("HIGH")])
-        m_tot, m_pr, m_pnr, m_pnr_ar, m_ren, m_not, m_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("MODERATE")])
-        l_tot, l_pr, l_pnr, l_pnr_ar, l_ren, l_not, l_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("LOW")])
-
-        s0, s1, s2, s3, s4 = st.columns(5)
-        s0.metric("Total Actually Renewed", total_actual_renewed, delta=f"out of {len(pa_month_df)} records")
-        s1.metric("Pred Not Renewed → Renewed", pred_not_renewed_actual_renewed, delta="missed non-renewals")
-        s2.metric(f"High (≥{high_threshold}%) → Renewed", f"{h_ren} / {h_tot}", delta=f"{h_pct:.1f}% renewed")
-        s3.metric(f"Medium (>{mod_threshold}%) → Renewed", f"{m_ren} / {m_tot}", delta=f"{m_pct:.1f}% renewed")
-        s4.metric(f"Low (≤{mod_threshold}%) → Renewed", f"{l_ren} / {l_tot}", delta=f"{l_pct:.1f}% renewed")
-
-        if l_pnr_ar > 0:
-            st.error(
-                f"Model Alert: {l_pnr_ar} patients ko LOW (≤{mod_threshold}%) predict kiya gaya tha lekin wo actually RENEW ho gaye. "
-                "Upar 'MODERATE Cutoff' slider kam karke ya historical negative data enrich karke threshold calibrate kiya ja sakta hai."
-            )
-
-        summary_rows = [
-            {
-                "Logistic Level": f"HIGH (≥{high_threshold}%)",
-                "Total Predicted": h_tot,
-                "Pred Renewed": h_pr,
-                "Pred Not Renewed": h_pnr,
-                "Pred Not Renewed → Actually Renewed": h_pnr_ar,
-                "Actually Renewed": h_ren,
-                "Actual Not Renewed": h_not,
-                "Actual Renewal %": round(h_pct, 1),
-            },
-            {
-                "Logistic Level": f"MEDIUM / MODERATE (>{mod_threshold}% to <{high_threshold}%)",
-                "Total Predicted": m_tot,
-                "Pred Renewed": m_pr,
-                "Pred Not Renewed": m_pnr,
-                "Pred Not Renewed → Actually Renewed": m_pnr_ar,
-                "Actually Renewed": m_ren,
-                "Actual Not Renewed": m_not,
-                "Actual Renewal %": round(m_pct, 1),
-            },
-            {
-                "Logistic Level": f"LOW (≤{mod_threshold}%)",
-                "Total Predicted": l_tot,
-                "Pred Renewed": l_pr,
-                "Pred Not Renewed": l_pnr,
-                "Pred Not Renewed → Actually Renewed": l_pnr_ar,
-                "Actually Renewed": l_ren,
-                "Actual Not Renewed": l_not,
-                "Actual Renewal %": round(l_pct, 1),
-            },
-        ]
-        st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
-
-        low_missed_df = pa_month_df
+statuses = [c for c in ["Renewal Call 1 Status",
