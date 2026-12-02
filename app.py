@@ -227,7 +227,9 @@ def num(row, col, default=np.nan):
     return default if pd.isna(v) else v
 
 
-def extract_month_year_series(df):
+def extract_month_year_df(df):
+    month_series = pd.Series("", index=df.index, dtype=str)
+    source_series = pd.Series("", index=df.index, dtype=str)
     candidate_cols = [
         "Actual Renewal Date", "Subscription End Date", "Next Plan Start Date",
         "Renewal Call 3 Date", "Renewal Call 2 Date", "Renewal Call 1 Date",
@@ -236,14 +238,11 @@ def extract_month_year_series(df):
     for col in candidate_cols:
         if col in df.columns:
             dt = pd.to_datetime(df[col], errors="coerce")
-            if dt.notna().any():
-                return dt.dt.strftime("%b %Y").fillna("")
-    for col in df.columns:
-        if "date" in col.lower() or "month" in col.lower():
-            dt = pd.to_datetime(df[col], errors="coerce")
-            if dt.notna().any():
-                return dt.dt.strftime("%b %Y").fillna("")
-    return pd.Series("", index=df.index, dtype=str)
+            formatted = dt.dt.strftime("%b %Y").fillna("")
+            missing = month_series.eq("") & formatted.ne("")
+            month_series.loc[missing] = formatted.loc[missing]
+            source_series.loc[missing] = col
+    return month_series, source_series
 
 
 def decide_caller(row):
@@ -642,7 +641,9 @@ if not prediction_actual.empty:
     prediction_actual["Predicted Outcome"] = np.where(prediction_actual["Predicted Score"] >= 50, "RENEWED", "NOT RENEWED")
     prediction_actual["Actual Outcome"] = np.where(history_outcome.loc[history_known_mask].reset_index(drop=True).eq(1), "RENEWED", "NOT RENEWED")
     prediction_actual["Prediction Result"] = np.where(prediction_actual["Predicted Outcome"].eq(prediction_actual["Actual Outcome"]), "CORRECT", "MISS")
-    prediction_actual["Month"] = extract_month_year_series(prediction_actual)
+    m_col, m_src = extract_month_year_df(prediction_actual)
+    prediction_actual["Month"] = m_col
+    prediction_actual["Month Source"] = m_src
 
 mode_col, _ = st.columns([2, 4])
 score_view = mode_col.selectbox(
@@ -900,9 +901,10 @@ with t5:
                 except ValueError:
                     month_dt_map[m_clean] = datetime.min
         available_months = sorted(month_dt_map.keys(), key=lambda x: month_dt_map[x], reverse=True)
+        default_month_idx = 1 if "Nov 2026" in available_months else 0
 
         f_col1, f_col2, f_col3 = st.columns(3)
-        selected_month = f_col1.selectbox("📅 Select Month & Year", ["All Months"] + available_months)
+        selected_month = f_col1.selectbox("📅 Select Month & Year", ["All Months"] + available_months, index=default_month_idx)
         selected_level = f_col2.selectbox("📊 Logistic Level", ["All", "HIGH", "MODERATE", "LOW"])
         selected_res = f_col3.selectbox("✅ Prediction Result", ["All", "CORRECT", "MISS"])
 
@@ -910,92 +912,8 @@ with t5:
         if selected_month != "All Months":
             pa_month_df = pa_month_df[pa_month_df["Month"].eq(selected_month)]
 
+        total_actual_renewed = int(pa_month_df["Actual Outcome"].eq("RENEWED").sum())
+
         def level_stats(df_sub):
             total_pred = len(df_sub)
-            act_ren = int(df_sub["Actual Outcome"].eq("RENEWED").sum()) if total_pred > 0 else 0
-            act_not_ren = int(df_sub["Actual Outcome"].eq("NOT RENEWED").sum()) if total_pred > 0 else 0
-            pct = (act_ren / total_pred * 100) if total_pred > 0 else 0.0
-            return total_pred, act_ren, act_not_ren, pct
-
-        h_tot, h_ren, h_not, h_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("HIGH")])
-        m_tot, m_ren, m_not, m_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("MODERATE")])
-        l_tot, l_ren, l_not, l_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("LOW")])
-
-        s1, s2, s3 = st.columns(3)
-        s1.metric("High → Actually Renewed", f"{h_ren} / {h_tot}", delta=f"{h_pct:.1f}% renewed")
-        s2.metric("Medium → Actually Renewed", f"{m_ren} / {m_tot}", delta=f"{m_pct:.1f}% renewed")
-        s3.metric("Low → Actually Renewed", f"{l_ren} / {l_tot}", delta=f"{l_pct:.1f}% renewed")
-
-        summary_rows = [
-            {"Logistic Level": "HIGH (≥75%)", "Total Predicted": h_tot, "Actually Renewed": h_ren, "Not Renewed": h_not, "Actual Renewal %": round(h_pct, 1)},
-            {"Logistic Level": "MEDIUM / MODERATE (60–75%)", "Total Predicted": m_tot, "Actually Renewed": m_ren, "Not Renewed": m_not, "Actual Renewal %": round(m_pct, 1)},
-            {"Logistic Level": "LOW (≤60%)", "Total Predicted": l_tot, "Actually Renewed": l_ren, "Not Renewed": l_not, "Actual Renewal %": round(l_pct, 1)},
-        ]
-        st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
-
-        pa_view = pa_month_df.copy()
-        if selected_level != "All":
-            pa_view = pa_view[pa_view["Predicted Probability"].eq(selected_level)]
-        if selected_res != "All":
-            pa_view = pa_view[pa_view["Prediction Result"].eq(selected_res)]
-
-        pa_cols = [
-            c for c in [
-                "Month", "Identifier", "Patient Name", "Predicted Score",
-                "Predicted Probability", "Predicted Outcome", "Actual Outcome", "Prediction Result"
-            ] if c in pa_view.columns
-        ]
-        st.dataframe(pa_view[pa_cols], use_container_width=True, hide_index=True)
-
-with t6:
-    st.subheader("📊 Component Scores")
-    comp_cols = ["Identifier", "Patient Name"] + [f"{f} Component Score" for f in FACTORS] + [
-        "Manual Base Score Before Penalty", "Call Gap Penalty", "Device Penalty",
-        "Manual Renewal Score", "Logistic Model Score", "Combined Renewal Score", "Final Renewal Score"
-    ]
-    available_cols = [c for c in comp_cols if c in call_list.columns]
-    st.dataframe(call_list[available_cols], use_container_width=True, hide_index=True)
-
-with t7:
-    st.subheader("✉️ Send Report Email")
-    with st.form("report_email_form"):
-        api_key = st.text_input("SendGrid API Key", type="password", value=os.getenv("SENDGRID_API_KEY", ""))
-        sender = st.text_input("Sender", value=DEFAULT_REPORT_SENDER)
-        recipients = st.text_input("To", value=DEFAULT_REPORT_RECIPIENTS)
-        cc = st.text_input("CC", value="")
-        bcc = st.text_input("BCC", value=DEFAULT_REPORT_BCC)
-        reason_form_url = st.text_input("Reason Form URL", value=DEFAULT_REASON_FORM_URL)
-        subject = st.text_input("Subject", value=f"Lyfe Renewal Intelligence Report - {TODAY}")
-        send_btn = st.form_submit_button("Send Email")
-
-    if send_btn:
-        to_list = parse_email_list(recipients)
-        cc_list = parse_email_list(cc)
-        bcc_list = parse_email_list(bcc)
-        renewed_cnt = int((~notrenewed).sum())
-        if not api_key.strip():
-            st.error("SendGrid API key missing.")
-        elif not is_valid_email(sender):
-            st.error("Invalid sender email.")
-        elif not to_list:
-            st.error("Invalid recipient email.")
-        else:
-            try:
-                xl_data = renewal_report_excel(call_list, pending, received)
-                html_txt = build_report_html(call_list, pending, received, renewed_cnt, reason_form_url=reason_form_url)
-                msg = create_report_email(
-                    sender=sender.strip(),
-                    recipients=to_list,
-                    cc_list=cc_list,
-                    bcc_list=bcc_list,
-                    subject=subject.strip(),
-                    html_body=html_txt,
-                    attachment_bytes=xl_data,
-                    attachment_name=f"Lyfe_Renewal_Report_{TODAY}.xlsx",
-                )
-                all_to = list(dict.fromkeys(to_list + cc_list + bcc_list))
-                with connect_sendgrid(api_key) as srv:
-                    srv.sendmail(sender.strip(), all_to, msg.as_string())
-                st.success(f"Email sent to {', '.join(to_list)}")
-            except Exception as ex:
-                st.error(f"Error sending email: {ex}")
+            act_ren = int(df_sub["Actual Outcome"].eq("RENEWED
