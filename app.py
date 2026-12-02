@@ -309,15 +309,15 @@ def not_suggested_notes(row):
     vitals = num(row, "Total Relevant Vitals - Last 30 Days", 0)
     esc = str(row.get("Escalation Status", "") or "").strip()
     if score_val <= MODERATE_THRESHOLD:
-        reasons.append(f"Score {score_val:.1f} is ≤ {MODERATE_THRESHOLD}% (Low priority)")
+        reasons.append(f"Score {score_val:.1f} is ≤ {MODERATE_THRESHOLD}%")
     if pd.isna(gap):
-        reasons.append("No completed call record")
+        reasons.append("No completed call")
     elif gap > 90:
-        reasons.append(f"Long call gap ({int(round(gap))} days)")
+        reasons.append(f"Call gap {int(round(gap))} days")
     if devices > 0 and vitals == 0:
-        reasons.append("Zero recent vitals despite active device")
+        reasons.append("No vitals on device")
     if esc == "Escalation":
-        reasons.append("Active escalation flagged")
+        reasons.append("Active escalation")
     return "; ".join(reasons)
 
 
@@ -722,11 +722,12 @@ with t2:
 
 with t3:
     st.subheader("👤 Patient Drill-Down")
-    if not call_list.empty:
-        options = call_list.apply(lambda r: f"{r.get('Identifier', '')} - {r.get('Patient Name', '')}", axis=1).tolist()
-        selected = st.selectbox("Select Patient", options)
+    drill_df = filtered.sort_values("Final Renewal Score", ascending=False).reset_index(drop=True)
+    if not drill_df.empty:
+        options = drill_df.apply(lambda r: f"{r.get('Identifier', '')} - {r.get('Patient Name', '')} ({r.get('Final Renewal Possibility', '')})", axis=1).tolist()
+        selected = st.selectbox("Select Patient (from filtered list)", options)
         idx = options.index(selected)
-        p_row = call_list.iloc[idx]
+        p_row = drill_df.iloc[idx]
 
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Active Final Score", f"{p_row['Final Renewal Score']:.1f}", p_row["Final Renewal Possibility"])
@@ -735,18 +736,44 @@ with t3:
         c4.metric("Assigned Caller", f"{p_row['Caller']} ({p_row['Caller Role']})")
 
         st.info(f"**Suggested Pitch:** {p_row['Suggested Renewal Pitch']}")
-        if p_row["Not Suggested Notes"]:
+        if p_row.get("Not Suggested Notes"):
             st.markdown(f"<div style='color:#c62828;font-weight:600;margin-bottom:8px'>Not Suggested: {p_row['Not Suggested Notes']}</div>", unsafe_allow_html=True)
         st.success(f"**Positive Highlights:** {p_row['Positive Highlights']}")
         st.warning(f"**Risk Factors:** {p_row['Risk Factors']}")
+
+        st.markdown("#### 🩺 Clinical, Vitals, Calls & NPS Details")
+        detail_pairs = [
+            ("Weight Reduction (kg)", "Weight Reduction"),
+            ("Weight Trend", "Weight Trend"),
+            ("SBP Reduction from Initial", "SBP Reduction"),
+            ("SBP Trend", "SBP Trend"),
+            ("LDL Reduction from Initial", "LDL Reduction"),
+            ("LDL Trend", "LDL Trend"),
+            ("HbA1c Reduction from Initial", "HbA1c Reduction"),
+            ("HbA1c Trend", "HbA1c Trend"),
+            ("Latest NPS Score", "Latest NPS"),
+            ("Total Relevant Vitals - Last 30 Days", "Vitals (30d)"),
+            ("Days Since Last Completed Call", "Call Gap (Days)"),
+            ("Renewal Calls Completed Count", "Completed Calls"),
+        ]
+        present_pairs = [(col, lbl) for col, lbl in detail_pairs if col in p_row.index]
+        for start_i in range(0, len(present_pairs), 6):
+            chunk = present_pairs[start_i:start_i + 6]
+            cols_ui = st.columns(len(chunk))
+            for ui_col, (col_name, label_name) in zip(cols_ui, chunk):
+                val = p_row.get(col_name, "")
+                disp = "—" if pd.isna(val) or str(val).strip() == "" else (f"{float(val):.1f}" if isinstance(val, (int, float, np.number)) and not float(val).is_integer() else (str(int(float(val))) if isinstance(val, (int, float, np.number)) else str(val)))
+                ui_col.metric(label_name, disp)
 
         p_key = p_row["_Patient_Key"]
         p_esc = escalations[escalations["_Patient_Key"] == p_key]
         if not p_esc.empty:
             st.error("🚨 Escalation History Found")
             st.dataframe(p_esc.drop(columns=["_Patient_Key"], errors="ignore"), use_container_width=True, hide_index=True)
+        else:
+            st.caption("No escalation record found for this patient.")
     else:
-        st.info("No patients available in the active call list.")
+        st.info("No patients available in the current filtered list.")
 
 with t4:
     st.subheader("🧠 Logistic Regression Model Diagnostics")
