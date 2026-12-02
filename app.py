@@ -36,7 +36,7 @@ PENALTIES = {
     "Call Gap More Than 90 Days": 8,
     "No Completed Call": 10,
 }
-HIGH_THRESHOLD, MODERATE_THRESHOLD = 75, 50
+HIGH_THRESHOLD, MODERATE_THRESHOLD = 75, 60
 LEARNING_RATE, TRAINING_ITERATIONS, REGULARIZATION = 0.025, 2200, 0.01
 MANUAL_FINAL_WEIGHT, LOGISTIC_FINAL_WEIGHT = 0.50, 0.50
 HIGH_VITALS_MIN = 10
@@ -206,13 +206,13 @@ def predict(df, c, m):
 
 
 def possibility(s):
-    return pd.Series(np.select([s >= HIGH_THRESHOLD, s >= MODERATE_THRESHOLD], ["HIGH", "MODERATE"], default="LOW"), index=s.index)
+    return pd.Series(np.select([s >= HIGH_THRESHOLD, s > MODERATE_THRESHOLD], ["HIGH", "MODERATE"], default="LOW"), index=s.index)
 
 
 def logistic_label(s):
     return pd.Series(
         np.select(
-            [s >= HIGH_THRESHOLD, s >= MODERATE_THRESHOLD, s >= 30],
+            [s >= HIGH_THRESHOLD, s > MODERATE_THRESHOLD, s >= 30],
             ["HIGH RENEWAL CHANCE", "MODERATE RENEWAL CHANCE", "LOW RENEWAL CHANCE"],
             default="VERY LOW RENEWAL CHANCE",
         ),
@@ -358,7 +358,7 @@ def suggested_pitch(row):
         "Ask for renewal confirmation and next-plan preference."
         if logistic >= HIGH_THRESHOLD
         else "Reinforce achieved benefits and resolve objections."
-        if logistic >= MODERATE_THRESHOLD
+        if logistic > MODERATE_THRESHOLD
         else "First understand barriers, affordability and service concerns."
     )
     return (
@@ -638,7 +638,7 @@ prediction_actual_components = hc.loc[history_known_mask].copy().reset_index(dro
 if not prediction_actual.empty:
     prediction_actual["Predicted Score"] = predict(prediction_actual, prediction_actual_components, model).clip(0, 100).round(1)
     prediction_actual["Predicted Probability"] = possibility(prediction_actual["Predicted Score"])
-    prediction_actual["Predicted Outcome"] = np.where(prediction_actual["Predicted Score"] >= 50, "RENEWED", "NOT RENEWED")
+    prediction_actual["Predicted Outcome"] = np.where(prediction_actual["Predicted Score"] > MODERATE_THRESHOLD, "RENEWED", "NOT RENEWED")
     prediction_actual["Actual Outcome"] = np.where(history_outcome.loc[history_known_mask].reset_index(drop=True).eq(1), "RENEWED", "NOT RENEWED")
     prediction_actual["Prediction Result"] = np.where(prediction_actual["Predicted Outcome"].eq(prediction_actual["Actual Outcome"]), "CORRECT", "MISS")
     m_col, m_src = extract_month_year_df(prediction_actual)
@@ -912,28 +912,64 @@ with t5:
             pa_month_df = pa_month_df[pa_month_df["Month"].eq(selected_month)]
 
         total_actual_renewed = int(pa_month_df["Actual Outcome"].eq("RENEWED").sum())
+        pred_not_renewed_actual_renewed = int(
+            pa_month_df["Predicted Outcome"].eq("NOT RENEWED").mul(pa_month_df["Actual Outcome"].eq("RENEWED")).sum()
+        )
 
         def level_stats(df_sub):
             total_pred = len(df_sub)
+            pred_ren = int(df_sub["Predicted Outcome"].eq("RENEWED").sum()) if total_pred > 0 else 0
+            pred_not_ren = int(df_sub["Predicted Outcome"].eq("NOT RENEWED").sum()) if total_pred > 0 else 0
+            pred_nr_act_r = int(
+                df_sub["Predicted Outcome"].eq("NOT RENEWED").mul(df_sub["Actual Outcome"].eq("RENEWED")).sum()
+            ) if total_pred > 0 else 0
             act_ren = int(df_sub["Actual Outcome"].eq("RENEWED").sum()) if total_pred > 0 else 0
             act_not_ren = int(df_sub["Actual Outcome"].eq("NOT RENEWED").sum()) if total_pred > 0 else 0
             pct = (act_ren / total_pred * 100) if total_pred > 0 else 0.0
-            return total_pred, act_ren, act_not_ren, pct
+            return total_pred, pred_ren, pred_not_ren, pred_nr_act_r, act_ren, act_not_ren, pct
 
-        h_tot, h_ren, h_not, h_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("HIGH")])
-        m_tot, m_ren, m_not, m_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("MODERATE")])
-        l_tot, l_ren, l_not, l_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("LOW")])
+        h_tot, h_pr, h_pnr, h_pnr_ar, h_ren, h_not, h_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("HIGH")])
+        m_tot, m_pr, m_pnr, m_pnr_ar, m_ren, m_not, m_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("MODERATE")])
+        l_tot, l_pr, l_pnr, l_pnr_ar, l_ren, l_not, l_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("LOW")])
 
-        s0, s1, s2, s3 = st.columns(4)
+        s0, s1, s2, s3, s4 = st.columns(5)
         s0.metric("Total Actually Renewed", total_actual_renewed, delta=f"out of {len(pa_month_df)} records")
-        s1.metric("High → Actually Renewed", f"{h_ren} / {h_tot}", delta=f"{h_pct:.1f}% renewed")
-        s2.metric("Medium → Actually Renewed", f"{m_ren} / {m_tot}", delta=f"{m_pct:.1f}% renewed")
-        s3.metric("Low → Actually Renewed", f"{l_ren} / {l_tot}", delta=f"{l_pct:.1f}% renewed")
+        s1.metric("Pred Not Renewed → Renewed", pred_not_renewed_actual_renewed, delta="missed non-renewals")
+        s2.metric("High → Actually Renewed", f"{h_ren} / {h_tot}", delta=f"{h_pct:.1f}% renewed")
+        s3.metric("Medium (>60%) → Renewed", f"{m_ren} / {m_tot}", delta=f"{m_pct:.1f}% renewed")
+        s4.metric("Low (≤60%) → Renewed", f"{l_ren} / {l_tot}", delta=f"{l_pct:.1f}% renewed")
 
         summary_rows = [
-            {"Logistic Level": "HIGH (≥75%)", "Total Predicted": h_tot, "Actually Renewed": h_ren, "Not Renewed": h_not, "Actual Renewal %": round(h_pct, 1)},
-            {"Logistic Level": "MEDIUM / MODERATE (50–74.9%)", "Total Predicted": m_tot, "Actually Renewed": m_ren, "Not Renewed": m_not, "Actual Renewal %": round(m_pct, 1)},
-            {"Logistic Level": "LOW (<50%)", "Total Predicted": l_tot, "Actually Renewed": l_ren, "Not Renewed": l_not, "Actual Renewal %": round(l_pct, 1)},
+            {
+                "Logistic Level": "HIGH (≥75%)",
+                "Total Predicted": h_tot,
+                "Pred Renewed": h_pr,
+                "Pred Not Renewed": h_pnr,
+                "Pred Not Renewed → Actually Renewed": h_pnr_ar,
+                "Actually Renewed": h_ren,
+                "Actual Not Renewed": h_not,
+                "Actual Renewal %": round(h_pct, 1),
+            },
+            {
+                "Logistic Level": "MEDIUM / MODERATE (>60% to <75%)",
+                "Total Predicted": m_tot,
+                "Pred Renewed": m_pr,
+                "Pred Not Renewed": m_pnr,
+                "Pred Not Renewed → Actually Renewed": m_pnr_ar,
+                "Actually Renewed": m_ren,
+                "Actual Not Renewed": m_not,
+                "Actual Renewal %": round(m_pct, 1),
+            },
+            {
+                "Logistic Level": "LOW (≤60%)",
+                "Total Predicted": l_tot,
+                "Pred Renewed": l_pr,
+                "Pred Not Renewed": l_pnr,
+                "Pred Not Renewed → Actually Renewed": l_pnr_ar,
+                "Actually Renewed": l_ren,
+                "Actual Not Renewed": l_not,
+                "Actual Renewal %": round(l_pct, 1),
+            },
         ]
         st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
 
