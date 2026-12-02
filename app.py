@@ -916,4 +916,91 @@ with t5:
 
         def level_stats(df_sub):
             total_pred = len(df_sub)
-            act_ren = int(df_sub["Actual Outcome"].eq("RENEWED
+            act_ren = int(df_sub["Actual Outcome"].eq("RENEWED").sum()) if total_pred > 0 else 0
+            act_not_ren = int(df_sub["Actual Outcome"].eq("NOT RENEWED").sum()) if total_pred > 0 else 0
+            pct = (act_ren / total_pred * 100) if total_pred > 0 else 0.0
+            return total_pred, act_ren, act_not_ren, pct
+
+        h_tot, h_ren, h_not, h_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("HIGH")])
+        m_tot, m_ren, m_not, m_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("MODERATE")])
+        l_tot, l_ren, l_not, l_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("LOW")])
+
+        s0, s1, s2, s3 = st.columns(4)
+        s0.metric("Total Actually Renewed", total_actual_renewed, delta=f"out of {len(pa_month_df)} records")
+        s1.metric("High → Actually Renewed", f"{h_ren} / {h_tot}", delta=f"{h_pct:.1f}% renewed")
+        s2.metric("Medium → Actually Renewed", f"{m_ren} / {m_tot}", delta=f"{m_pct:.1f}% renewed")
+        s3.metric("Low → Actually Renewed", f"{l_ren} / {l_tot}", delta=f"{l_pct:.1f}% renewed")
+
+        summary_rows = [
+            {"Logistic Level": "HIGH (≥75%)", "Total Predicted": h_tot, "Actually Renewed": h_ren, "Not Renewed": h_not, "Actual Renewal %": round(h_pct, 1)},
+            {"Logistic Level": "MEDIUM / MODERATE (60–75%)", "Total Predicted": m_tot, "Actually Renewed": m_ren, "Not Renewed": m_not, "Actual Renewal %": round(m_pct, 1)},
+            {"Logistic Level": "LOW (≤60%)", "Total Predicted": l_tot, "Actually Renewed": l_ren, "Not Renewed": l_not, "Actual Renewal %": round(l_pct, 1)},
+        ]
+        st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
+
+        pa_view = pa_month_df.copy()
+        if selected_level != "All":
+            pa_view = pa_view[pa_view["Predicted Probability"].eq(selected_level)]
+        if selected_res != "All":
+            pa_view = pa_view[pa_view["Prediction Result"].eq(selected_res)]
+
+        pa_cols = [
+            c for c in [
+                "Month", "Month Source", "Identifier", "Patient Name", "Predicted Score",
+                "Predicted Probability", "Predicted Outcome", "Actual Outcome", "Prediction Result"
+            ] if c in pa_view.columns
+        ]
+        st.dataframe(pa_view[pa_cols], use_container_width=True, hide_index=True)
+
+with t6:
+    st.subheader("📊 Component Scores")
+    comp_cols = ["Identifier", "Patient Name"] + [f"{f} Component Score" for f in FACTORS] + [
+        "Manual Base Score Before Penalty", "Call Gap Penalty", "Device Penalty",
+        "Manual Renewal Score", "Logistic Model Score", "Combined Renewal Score", "Final Renewal Score"
+    ]
+    available_cols = [c for c in comp_cols if c in call_list.columns]
+    st.dataframe(call_list[available_cols], use_container_width=True, hide_index=True)
+
+with t7:
+    st.subheader("✉️ Send Report Email")
+    with st.form("report_email_form"):
+        api_key = st.text_input("SendGrid API Key", type="password", value=os.getenv("SENDGRID_API_KEY", ""))
+        sender = st.text_input("Sender", value=DEFAULT_REPORT_SENDER)
+        recipients = st.text_input("To", value=DEFAULT_REPORT_RECIPIENTS)
+        cc = st.text_input("CC", value="")
+        bcc = st.text_input("BCC", value=DEFAULT_REPORT_BCC)
+        reason_form_url = st.text_input("Reason Form URL", value=DEFAULT_REASON_FORM_URL)
+        subject = st.text_input("Subject", value=f"Lyfe Renewal Intelligence Report - {TODAY}")
+        send_btn = st.form_submit_button("Send Email")
+
+    if send_btn:
+        to_list = parse_email_list(recipients)
+        cc_list = parse_email_list(cc)
+        bcc_list = parse_email_list(bcc)
+        renewed_cnt = int((~notrenewed).sum())
+        if not api_key.strip():
+            st.error("SendGrid API key missing.")
+        elif not is_valid_email(sender):
+            st.error("Invalid sender email.")
+        elif not to_list:
+            st.error("Invalid recipient email.")
+        else:
+            try:
+                xl_data = renewal_report_excel(call_list, pending, received)
+                html_txt = build_report_html(call_df=call_list, pending_df=pending, received_df=received, renewed_count=renewed_cnt, reason_form_url=reason_form_url)
+                msg = create_report_email(
+                    sender=sender.strip(),
+                    recipients=to_list,
+                    cc_list=cc_list,
+                    bcc_list=bcc_list,
+                    subject=subject.strip(),
+                    html_body=html_txt,
+                    attachment_bytes=xl_data,
+                    attachment_name=f"Lyfe_Renewal_Report_{TODAY}.xlsx",
+                )
+                all_to = list(dict.fromkeys(to_list + cc_list + bcc_list))
+                with connect_sendgrid(api_key) as srv:
+                    srv.sendmail(sender.strip(), all_to, msg.as_string())
+                st.success(f"Email sent to {', '.join(to_list)}")
+            except Exception as ex:
+                st.error(f"Error sending email: {ex}")
