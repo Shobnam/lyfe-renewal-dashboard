@@ -1,8 +1,5 @@
 import io
-import json
-import os
 import smtplib
-import tempfile
 from datetime import date, datetime
 from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
@@ -584,7 +581,7 @@ with t3:
         detail_sections = {
             "📅 Plan & Renewal": [
                 "Source", "Email", "Caller", "Caller Role", "HC Name", "LCM Name",
-                "Current Plan Name", "Current Plan Duration", "Current Plan Price",
+                "Current Plan Duration",
                 "Subscription Start Date", "Subscription End Date", "Days Remaining",
                 "Days to / Since Plan Expiry", "Renewal Status", "Actual Renewal Date",
                 "Next Plan Name", "Next Plan Start Date", "Next Plan End Date",
