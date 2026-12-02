@@ -724,13 +724,13 @@ with t3:
     st.subheader("👤 Patient Drill-Down")
     drill_df = filtered.sort_values("Final Renewal Score", ascending=False).reset_index(drop=True)
     if not drill_df.empty:
-        options = drill_df.apply(lambda r: f"{r.get('Identifier', '')} - {r.get('Patient Name', '')} ({r.get('Final Renewal Possibility', '')})", axis=1).tolist()
-        selected = st.selectbox("Select Patient (from filtered list)", options)
+        options = drill_df.apply(lambda r: f"{r.get('Identifier', '')} - {r.get('Patient Name', '')}", axis=1).tolist()
+        selected = st.selectbox("Select Patient", options)
         idx = options.index(selected)
         p_row = drill_df.iloc[idx]
 
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Active Final Score", f"{p_row['Final Renewal Score']:.1f}", p_row["Final Renewal Possibility"])
+        c1.metric("Final Score", f"{p_row['Final Renewal Score']:.1f}", p_row["Final Renewal Possibility"])
         c2.metric("Manual Score", f"{p_row['Manual Renewal Score']:.1f}", p_row["Manual Possibility"])
         c3.metric("Logistic Score", f"{p_row['Logistic Model Score']:.1f}", p_row["Logistic Prediction"])
         c4.metric("Assigned Caller", f"{p_row['Caller']} ({p_row['Caller Role']})")
@@ -741,8 +741,8 @@ with t3:
         st.success(f"**Positive Highlights:** {p_row['Positive Highlights']}")
         st.warning(f"**Risk Factors:** {p_row['Risk Factors']}")
 
-        st.markdown("#### 🩺 Clinical, Vitals, Calls & NPS Details")
-        detail_pairs = [
+        st.markdown("### 🩺 Clinical, Vitals, Calls & NPS Details")
+        grid_fields = [
             ("Weight Reduction (kg)", "Weight Reduction"),
             ("Weight Trend", "Weight Trend"),
             ("SBP Reduction from Initial", "SBP Reduction"),
@@ -756,14 +756,27 @@ with t3:
             ("Days Since Last Completed Call", "Call Gap (Days)"),
             ("Renewal Calls Completed Count", "Completed Calls"),
         ]
-        present_pairs = [(col, lbl) for col, lbl in detail_pairs if col in p_row.index]
-        for start_i in range(0, len(present_pairs), 6):
-            chunk = present_pairs[start_i:start_i + 6]
-            cols_ui = st.columns(len(chunk))
-            for ui_col, (col_name, label_name) in zip(cols_ui, chunk):
-                val = p_row.get(col_name, "")
-                disp = "—" if pd.isna(val) or str(val).strip() == "" else (f"{float(val):.1f}" if isinstance(val, (int, float, np.number)) and not float(val).is_integer() else (str(int(float(val))) if isinstance(val, (int, float, np.number)) else str(val)))
-                ui_col.metric(label_name, disp)
+        for row_start in range(0, len(grid_fields), 6):
+            row_items = grid_fields[row_start:row_start + 6]
+            g_cols = st.columns(6)
+            for i in range(6):
+                if i < len(row_items):
+                    col_k, col_label = row_items[i]
+                    raw_v = p_row.get(col_k, "")
+                    if pd.isna(raw_v) or str(raw_v).strip() == "":
+                        txt_v = "—"
+                    elif isinstance(raw_v, (int, float, np.number)):
+                        f_v = float(raw_v)
+                        txt_v = str(int(f_v)) if f_v.is_integer() else f"{f_v:.1f}"
+                    else:
+                        txt_v = str(raw_v).strip()
+                    g_cols[i].markdown(
+                        f"<div style='padding:4px 0'>"
+                        f"<div style='font-size:12px;color:#555'>{col_label}</div>"
+                        f"<div style='font-size:28px;font-weight:400;color:#222;white-space:nowrap;overflow:hidden;text-overflow:ellipsis'>{txt_v}</div>"
+                        f"</div>",
+                        unsafe_allow_html=True,
+                    )
 
         p_key = p_row["_Patient_Key"]
         p_esc = escalations[escalations["_Patient_Key"] == p_key]
@@ -771,9 +784,9 @@ with t3:
             st.error("🚨 Escalation History Found")
             st.dataframe(p_esc.drop(columns=["_Patient_Key"], errors="ignore"), use_container_width=True, hide_index=True)
         else:
-            st.caption("No escalation record found for this patient.")
+            st.markdown("<div style='color:#777;font-size:14px;margin-top:6px'>No escalation record found for this patient.</div>", unsafe_allow_html=True)
     else:
-        st.info("No patients available in the current filtered list.")
+        st.info("No patients available in the active call list.")
 
 with t4:
     st.subheader("🧠 Logistic Regression Model Diagnostics")
