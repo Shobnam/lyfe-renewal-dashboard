@@ -227,6 +227,25 @@ def num(row, col, default=np.nan):
     return default if pd.isna(v) else v
 
 
+def extract_month_series(df):
+    candidate_cols = [
+        "Actual Renewal Date", "Subscription End Date", "Next Plan Start Date",
+        "Renewal Call 3 Date", "Renewal Call 2 Date", "Renewal Call 1 Date",
+        "Last Renewal Call Date", "Last Completed Call Date", "Subscription Start Date"
+    ]
+    for col in candidate_cols:
+        if col in df.columns:
+            dt = pd.to_datetime(df[col], errors="coerce")
+            if dt.notna().any():
+                return dt.dt.to_period("M").astype(str)
+    for col in df.columns:
+        if "date" in col.lower() or "month" in col.lower():
+            dt = pd.to_datetime(df[col], errors="coerce")
+            if dt.notna().any():
+                return dt.dt.to_period("M").astype(str)
+    return pd.Series("", index=df.index, dtype=str)
+
+
 def decide_caller(row):
     hc = str(row.get("HC Name", "") or "").strip()
     lcm = str(row.get("LCM Name", "") or "").strip()
@@ -291,59 +310,44 @@ def risk_factors(row):
     parts = []
     gap = num(row, "Days Since Last Completed Call")
     if pd.isna(gap):
-        parts.append("No completed-call date available (-10 pts)")
-    elif gap > 90:
-        parts.append(f"Last completed call {int(round(gap))} days ago (-8 pts)")
-    elif gap > 60:
-        parts.append(f"Call gap {int(round(gap))} days (-5 pts)")
+        parts.append("No completed call date")
     elif gap > 30:
-        parts.append(f"Call gap {int(round(gap))} days (-2 pts)")
+        parts.append(f"Last call {int(round(gap))} days ago")
     devices = num(row, "Vital Devices Available", num(row, "Active Device Count", 0))
     vitals = num(row, "Total Relevant Vitals - Last 30 Days", 0)
     if devices > 0 and vitals == 0:
-        parts.append("Device available but no recent vitals (-15 pts)")
+        parts.append("Device available but no recent vitals")
     pending_calls = num(row, "System Renewal Calls Remaining", 0)
     if pending_calls > 0:
         parts.append(f"{int(round(pending_calls))} renewal call(s) pending")
     return "; ".join(parts) if parts else "No major risk flag"
 
 
-def not_suggested_reasons(row):
-    reasons_list = []
-    man_score = num(row, "Manual Renewal Score", 0)
-    log_score = num(row, "Logistic Model Score", 0)
-    fin_score = num(row, "Final Renewal Score", 0)
-    gap_pen = num(row, "Call Gap Penalty", 0)
-    dev_pen = num(row, "Device Penalty", 0)
-    esc = str(row.get("Escalation Status", "") or "").strip()
+def not_suggested_simple(row):
+    notes = []
+    gap_days = num(row, "Days Since Last Completed Call")
+    if pd.isna(gap_days):
+        notes.append("Call date missing")
+    elif gap_days > 30:
+        notes.append(f"Call gap {int(round(gap_days))} days")
 
-    if gap_pen > 0:
-        gap_days = num(row, "Days Since Last Completed Call")
-        if pd.isna(gap_days):
-            reasons_list.append(f"Call gap penalty (-{gap_pen:g}: no completed call date)")
-        else:
-            reasons_list.append(f"Call gap penalty (-{gap_pen:g}: {int(round(gap_days))} days gap)")
-    if dev_pen > 0:
-        reasons_list.append(f"Device penalty (-{dev_pen:g}: device available, 0 recent vitals)")
+    devices = num(row, "Vital Devices Available", num(row, "Active Device Count", 0))
+    vitals = num(row, "Total Relevant Vitals - Last 30 Days", 0)
+    if devices > 0 and vitals == 0:
+        notes.append("No vitals in last 30 days")
 
-    weak_factors = []
+    low_parts = []
     for f in FACTORS:
-        f_val = num(row, f"{f} Component Score")
-        if pd.notna(f_val) and f_val < 50:
-            weak_factors.append(f"{f} ({f_val:.0f})")
-    if weak_factors:
-        reasons_list.append(f"Low component scores (<50): {', '.join(weak_factors)}")
+        val = num(row, f"{f} Component Score")
+        if pd.notna(val) and val < 50:
+            low_parts.append(f"{f} ({val:.0f})")
+    if low_parts:
+        notes.append(f"Low engagement: {', '.join(low_parts)}")
 
-    if man_score <= MODERATE_THRESHOLD:
-        reasons_list.append(f"Manual score low ({man_score:.1f} ≤ {MODERATE_THRESHOLD}%)")
-    if log_score <= MODERATE_THRESHOLD:
-        reasons_list.append(f"Logistic score low ({log_score:.1f} ≤ {MODERATE_THRESHOLD}%)")
-    if fin_score <= MODERATE_THRESHOLD:
-        reasons_list.append(f"Active/Final score below threshold ({fin_score:.1f} ≤ {MODERATE_THRESHOLD}%)")
-    if esc == "Escalation":
-        reasons_list.append("Active escalation flagged")
+    if str(row.get("Escalation Status", "") or "").strip() == "Escalation":
+        notes.append("Active escalation")
 
-    return reasons_list
+    return notes
 
 
 def suggested_pitch(row):
@@ -638,6 +642,7 @@ if not prediction_actual.empty:
     prediction_actual["Predicted Outcome"] = np.where(prediction_actual["Predicted Score"] >= 50, "RENEWED", "NOT RENEWED")
     prediction_actual["Actual Outcome"] = np.where(history_outcome.loc[history_known_mask].reset_index(drop=True).eq(1), "RENEWED", "NOT RENEWED")
     prediction_actual["Prediction Result"] = np.where(prediction_actual["Predicted Outcome"].eq(prediction_actual["Actual Outcome"]), "CORRECT", "MISS")
+    prediction_actual["Month"] = extract_month_series(prediction_actual)
 
 mode_col, _ = st.columns([2, 4])
 score_view = mode_col.selectbox(
@@ -780,11 +785,11 @@ with t3:
         st.markdown(f"**Risk Factors:** {row.get('Risk Factors','')}")
         st.info(f"💬 **Suggested Renewal Pitch:** {row.get('Suggested Renewal Pitch','')}")
 
-        ns_reasons = not_suggested_reasons(row)
-        if ns_reasons:
+        ns_notes = not_suggested_simple(row)
+        if ns_notes:
             st.markdown(
                 f"<div style='color:#c62828;font-weight:600;margin-top:-6px;margin-bottom:10px'>"
-                f"Not Suggested (Score/Call impact): {' • '.join(ns_reasons)}"
+                f"Not Suggested: {', '.join(ns_notes)}"
                 f"</div>",
                 unsafe_allow_html=True,
             )
@@ -886,29 +891,43 @@ with t5:
     if prediction_actual.empty:
         st.info("No historical records with known Renewal Outcome found.")
     else:
-        high_pred = prediction_actual[prediction_actual["Predicted Probability"].eq("HIGH")]
-        high_pred_cnt = len(high_pred)
-        high_renewed_cnt = int(high_pred["Actual Outcome"].eq("RENEWED").sum())
-        high_conv_pct = (high_renewed_cnt / high_pred_cnt * 100) if high_pred_cnt > 0 else 0.0
+        available_months = sorted([m_val for m_val in prediction_actual["Month"].dropna().unique() if str(m_val).strip()])
+        f_col1, f_col2, f_col3 = st.columns(3)
+        selected_month = f_col1.selectbox("📅 Select Month", ["All Months"] + available_months)
+        selected_level = f_col2.selectbox("📊 Probability Level", ["All", "HIGH", "MODERATE", "LOW"])
+        selected_res = f_col3.selectbox("✅ Prediction Result", ["All", "CORRECT", "MISS"])
 
-        pa_m1, pa_m2, pa_m3, pa_m4 = st.columns(4)
-        pa_m1.metric("Logistic HIGH Predicted", high_pred_cnt)
-        pa_m2.metric("HIGH Actually Renewed", f"{high_renewed_cnt} / {high_pred_cnt}")
-        pa_m3.metric("HIGH Renewal Rate", f"{high_conv_pct:.1f}%")
-        correct_cnt = int(prediction_actual["Prediction Result"].eq("CORRECT").sum())
-        pa_m4.metric("Overall Match Rate", f"{(correct_cnt / len(prediction_actual) * 100):.1f}%")
+        pa_view = prediction_actual.copy()
+        if selected_month != "All Months":
+            pa_view = pa_view[pa_view["Month"].eq(selected_month)]
 
-        st.caption(
-            f"Logistic HIGH (≥{HIGH_THRESHOLD}%): {high_pred_cnt} patients predicted HIGH, "
-            f"out of which {high_renewed_cnt} actually renewed ({high_conv_pct:.1f}%)."
-        )
+        def bucket_summary(df_sub, label_name):
+            pred_cnt = len(df_sub)
+            act_ren = int(df_sub["Actual Outcome"].eq("RENEWED").sum()) if pred_cnt > 0 else 0
+            rate = (act_ren / pred_cnt * 100) if pred_cnt > 0 else 0.0
+            return f"{act_ren} / {pred_cnt} ({rate:.1f}%)"
+
+        h_df = pa_view[pa_view["Predicted Probability"].eq("HIGH")]
+        m_df = pa_view[pa_view["Predicted Probability"].eq("MODERATE")]
+        l_df = pa_view[pa_view["Predicted Probability"].eq("LOW")]
+
+        s1, s2, s3 = st.columns(3)
+        s1.metric("High → Actual Renewed", bucket_summary(h_df, "HIGH"))
+        s2.metric("Moderate → Actual Renewed", bucket_summary(m_df, "MODERATE"))
+        s3.metric("Low → Actual Renewed", bucket_summary(l_df, "LOW"))
+
+        if selected_level != "All":
+            pa_view = pa_view[pa_view["Predicted Probability"].eq(selected_level)]
+        if selected_res != "All":
+            pa_view = pa_view[pa_view["Prediction Result"].eq(selected_res)]
+
         pa_cols = [
             c for c in [
-                "Identifier", "Patient Name", "Predicted Score", "Predicted Probability",
-                "Predicted Outcome", "Actual Outcome", "Prediction Result"
-            ] if c in prediction_actual.columns
+                "Month", "Identifier", "Patient Name", "Predicted Score",
+                "Predicted Probability", "Predicted Outcome", "Actual Outcome", "Prediction Result"
+            ] if c in pa_view.columns
         ]
-        st.dataframe(prediction_actual[pa_cols], use_container_width=True, hide_index=True)
+        st.dataframe(pa_view[pa_cols], use_container_width=True, hide_index=True)
 
 with t6:
     st.subheader("📊 Component Scores")
