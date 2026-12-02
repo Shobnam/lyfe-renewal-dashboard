@@ -15,18 +15,24 @@ import streamlit as st
 
 st.set_page_config(page_title="Lyfe Renewal Intelligence", page_icon="🩺", layout="wide")
 st.title("🩺 Lyfe Renewal Intelligence")
-st.caption("Daily Excel upload → Fixed manual score + Logistic Regression → Final renewal call list")
+st.caption("Daily Excel upload → Fixed manual score + Calibrated Logistic Regression → Final renewal call list")
 
 CURRENT_SHEET = "Current_Renewal_Patients"
 HISTORY_SHEET = "Historical_Renewed_2026"
 OUTCOME_COLUMN = "Renewal Outcome"
 FACTORS = ["LCM", "HC", "CT", "Psychotherapist", "Device/Vitals", "Clinical", "NPS"]
-MODEL_FEATURES = [
+BASE_MODEL_FEATURES = [
     "LCM Score", "HC Score", "CT Score", "Psychotherapist Score",
     "Device/Vitals Score", "Clinical Score", "NPS Score",
     "Days Since Last Completed Call", "Total Relevant Vitals - Last 30 Days",
     "LCM Calls Completed", "HC Calls Completed", "CT Calls Completed",
     "Psychotherapist Sessions Completed"
+]
+MODEL_FEATURES = BASE_MODEL_FEATURES + [
+    "Total Completed Sessions",
+    "Average Engagement Score",
+    "Has Recent Vitals",
+    "Call Gap Over 60 Days",
 ]
 MANUAL_WEIGHTS = {"LCM": 10, "HC": 10, "CT": 20, "Psychotherapist": 15, "Device/Vitals": 15, "Clinical": 20, "NPS": 10}
 PENALTIES = {
@@ -36,8 +42,7 @@ PENALTIES = {
     "Call Gap More Than 90 Days": 8,
     "No Completed Call": 10,
 }
-HIGH_THRESHOLD, MODERATE_THRESHOLD = 75, 60
-LEARNING_RATE, TRAINING_ITERATIONS, REGULARIZATION = 0.025, 2200, 0.01
+LEARNING_RATE, TRAINING_ITERATIONS, REGULARIZATION = 0.02, 2600, 0.003
 MANUAL_FINAL_WEIGHT, LOGISTIC_FINAL_WEIGHT = 0.50, 0.50
 HIGH_VITALS_MIN = 10
 SMTP_SERVER, SMTP_PORT = "smtp.sendgrid.net", 587
@@ -137,13 +142,32 @@ def weighted_score(components, weights):
 
 
 def model_features(df, c):
-    cols = [c[x].fillna(0).clip(0, 100) for x in FACTORS] + [
-        first_numeric(df, ["Days Since Last Completed Call", "Days Since Last Completed Call at Plan End"], 180).clip(0, 365),
-        first_numeric(df, ["Total Relevant Vitals - Last 30 Days", "Vital Readings - Last 30 Days of Plan"], 0).clip(0, 500),
-        numeric_series(df, "LCM Calls Completed", 0).fillna(0).clip(0, 50),
-        numeric_series(df, "HC Calls Completed", 0).fillna(0).clip(0, 50),
-        numeric_series(df, "CT Calls Completed", 0).fillna(0).clip(0, 50),
-        numeric_series(df, "Psychotherapist Sessions Completed", 0).fillna(0).clip(0, 50),
+    comp_df = pd.DataFrame({f: c[f].fillna(0).clip(0, 100) for f in FACTORS}, index=df.index)
+    gap_vals = first_numeric(df, ["Days Since Last Completed Call", "Days Since Last Completed Call at Plan End"], 180).clip(0, 365)
+    vitals_vals = first_numeric(df, ["Total Relevant Vitals - Last 30 Days", "Vital Readings - Last 30 Days of Plan"], 0).clip(0, 500)
+    lcm_c = numeric_series(df, "LCM Calls Completed", 0).fillna(0).clip(0, 50)
+    hc_c = numeric_series(df, "HC Calls Completed", 0).fillna(0).clip(0, 50)
+    ct_c = numeric_series(df, "CT Calls Completed", 0).fillna(0).clip(0, 50)
+    psy_c = numeric_series(df, "Psychotherapist Sessions Completed", 0).fillna(0).clip(0, 50)
+
+    total_sessions = (lcm_c + hc_c + ct_c + psy_c).clip(0, 200)
+    avg_engagement = comp_df.mean(axis=1).clip(0, 100)
+    has_recent_vitals = (vitals_vals > 0).astype(float)
+    call_gap_over_60 = (gap_vals > 60).astype(float)
+
+    cols = [
+        comp_df[f] for f in FACTORS
+    ] + [
+        gap_vals,
+        vitals_vals,
+        lcm_c,
+        hc_c,
+        ct_c,
+        psy_c,
+        total_sessions,
+        avg_engagement,
+        has_recent_vitals,
+        call_gap_over_60,
     ]
     return np.column_stack([x.to_numpy(float) for x in cols])
 
@@ -165,6 +189,26 @@ def sigmoid(z):
     return 1 / (1 + np.exp(-np.clip(z, -35, 35)))
 
 
+def fit_logistic_params(X, y, lr=LEARNING_RATE, iters=TRAINING_ITERATIONS, reg=REGULARIZATION):
+    r, n = int((y == 1).sum()), int((y == 0).sum())
+    if not r or not n:
+        raise ValueError(f"Both outcome classes required. Renewed={r}, Not Renewed={n}")
+    mean, sd = X.mean(0), X.std(0)
+    sd[sd < 1e-6] = 1
+    xs = (X - mean) / sd
+    beta = np.zeros(xs.shape[1] + 1)
+    # Softened class weight so minority class doesn't distort calibrated probabilities excessively
+    raw_w1 = np.sqrt(len(y) / (2 * r))
+    raw_w0 = np.sqrt(len(y) / (2 * n))
+    sw = np.where(y == 1, raw_w1, raw_w0)
+    for _ in range(iters):
+        e = (sigmoid(beta[0] + xs @ beta[1:]) - y) * sw
+        beta[0] -= lr * e.mean()
+        beta[1:] -= lr * ((xs.T @ e) / len(y) + reg * beta[1:])
+    probs = sigmoid(beta[0] + xs @ beta[1:])
+    return beta, mean, sd, probs
+
+
 def train_logistic(df, c):
     y0 = renewal_outcome(df)
     mask = y0.isin([0, 1])
@@ -173,21 +217,36 @@ def train_logistic(df, c):
     r, n = int((y == 1).sum()), int((y == 0).sum())
     if not r or not n:
         raise ValueError(f"Both outcome classes required. Renewed={r}, Not Renewed={n}")
-    mean, sd = X.mean(0), X.std(0)
-    sd[sd < 1e-6] = 1
-    xs = (X - mean) / sd
-    beta = np.zeros(xs.shape[1] + 1)
-    sw = np.where(y == 1, len(y) / (2 * r), len(y) / (2 * n))
-    for _ in range(TRAINING_ITERATIONS):
-        e = (sigmoid(beta[0] + xs @ beta[1:]) - y) * sw
-        beta[0] -= LEARNING_RATE * e.mean()
-        beta[1:] -= LEARNING_RATE * ((xs.T @ e) / len(y) + REGULARIZATION * beta[1:])
-    probs = sigmoid(beta[0] + xs @ beta[1:])
-    preds = (probs >= 0.5).astype(float)
+
+    beta, mean, sd, probs = fit_logistic_params(X, y)
+
+    # 5-fold stratified-like out-of-fold validation
+    rng = np.random.default_rng(42)
+    oof_probs = np.zeros(len(y))
+    pos_idx = rng.permutation(np.where(y == 1)[0])
+    neg_idx = rng.permutation(np.where(y == 0)[0])
+    k_folds = min(5, len(y))
+    if k_folds >= 2:
+        pos_splits = np.array_split(pos_idx, k_folds)
+        neg_splits = np.array_split(neg_idx, k_folds)
+        for k in range(k_folds):
+            val_idx = np.concatenate([pos_splits[k], neg_splits[k]])
+            train_mask = np.ones(len(y), dtype=bool)
+            train_mask[val_idx] = False
+            if y[train_mask].sum() > 0 and (1 - y[train_mask]).sum() > 0:
+                b_k, m_k, s_k, _ = fit_logistic_params(X[train_mask], y[train_mask])
+                x_val_s = (X[val_idx] - m_k) / s_k
+                oof_probs[val_idx] = sigmoid(b_k[0] + x_val_s @ b_k[1:])
+            else:
+                oof_probs[val_idx] = probs[val_idx]
+    else:
+        oof_probs = probs.copy()
+
+    preds = (oof_probs >= 0.5).astype(float)
     accuracy = float((preds == y).mean() * 100)
-    pos_scores = probs[y == 1]
-    neg_scores = probs[y == 0]
-    auc = float((pos_scores[:, None] > neg_scores[None, :]).mean() + 0.5 * (pos_scores[:, None] == neg_scores[None, :]).mean())
+    pos_scores = oof_probs[y == 1]
+    neg_scores = oof_probs[y == 0]
+    auc = float((pos_scores[:, None] > neg_scores[None, :]).mean() + 0.5 * (pos_scores[:, None] == neg_scores[None, :]).mean()) if len(pos_scores) and len(neg_scores) else 0.5
     tp = int(((preds == 1) & (y == 1)).sum())
     fp = int(((preds == 1) & (y == 0)).sum())
     fn = int(((preds == 0) & (y == 1)).sum())
@@ -197,6 +256,7 @@ def train_logistic(df, c):
         "coefficients": beta, "means": mean, "sds": sd,
         "training_rows": len(y), "renewed_rows": r, "not_renewed_rows": n,
         "accuracy": accuracy, "auc": auc, "recall": recall, "precision": precision,
+        "oof_probs": oof_probs,
     }
 
 
@@ -205,14 +265,14 @@ def predict(df, c, m):
     return pd.Series(sigmoid(m["coefficients"][0] + ((x - m["means"]) / m["sds"]) @ m["coefficients"][1:]) * 100, index=df.index)
 
 
-def possibility(s):
-    return pd.Series(np.select([s >= HIGH_THRESHOLD, s > MODERATE_THRESHOLD], ["HIGH", "MODERATE"], default="LOW"), index=s.index)
+def possibility(s, high_th=75, mod_th=60):
+    return pd.Series(np.select([s >= high_th, s > mod_th], ["HIGH", "MODERATE"], default="LOW"), index=s.index)
 
 
-def logistic_label(s):
+def logistic_label(s, high_th=75, mod_th=60):
     return pd.Series(
         np.select(
-            [s >= HIGH_THRESHOLD, s > MODERATE_THRESHOLD, s >= 30],
+            [s >= high_th, s > mod_th, s >= 30],
             ["HIGH RENEWAL CHANCE", "MODERATE RENEWAL CHANCE", "LOW RENEWAL CHANCE"],
             default="VERY LOW RENEWAL CHANCE",
         ),
@@ -350,15 +410,15 @@ def not_suggested_simple(row):
     return notes
 
 
-def suggested_pitch(row):
+def suggested_pitch(row, high_th=75, mod_th=60):
     name = str(row.get("Patient Name", "patient") or "patient").strip()
     plan = str(row.get("Current Plan Name", "current plan") or "current plan").strip()
     logistic = num(row, "Logistic Model Score", 0)
     guidance = (
         "Ask for renewal confirmation and next-plan preference."
-        if logistic >= HIGH_THRESHOLD
+        if logistic >= high_th
         else "Reinforce achieved benefits and resolve objections."
-        if logistic > MODERATE_THRESHOLD
+        if logistic > mod_th
         else "First understand barriers, affordability and service concerns."
     )
     return (
@@ -631,26 +691,30 @@ except Exception as e:
     st.exception(e)
     st.stop()
 
+top_col1, top_col2, top_col3 = st.columns([2, 2, 2])
+score_view = top_col1.selectbox(
+    "⚖️ Manual vs Logistic View",
+    ["Manual Only", "Logistic Only", "Combined (50/50)"],
+    index=2,
+)
+high_threshold = top_col2.slider("🔥 HIGH Cutoff (%)", min_value=65, max_value=90, value=75, step=5)
+mod_threshold = top_col3.slider("⚡ MODERATE Cutoff (>%)", min_value=30, max_value=70, value=60, step=5)
+if mod_threshold >= high_threshold:
+    mod_threshold = max(10, high_threshold - 10)
+
 history_outcome = renewal_outcome(history)
 history_known_mask = history_outcome.isin([0, 1])
 prediction_actual = history.loc[history_known_mask].copy().reset_index(drop=True)
 prediction_actual_components = hc.loc[history_known_mask].copy().reset_index(drop=True)
 if not prediction_actual.empty:
     prediction_actual["Predicted Score"] = predict(prediction_actual, prediction_actual_components, model).clip(0, 100).round(1)
-    prediction_actual["Predicted Probability"] = possibility(prediction_actual["Predicted Score"])
-    prediction_actual["Predicted Outcome"] = np.where(prediction_actual["Predicted Score"] > MODERATE_THRESHOLD, "RENEWED", "NOT RENEWED")
+    prediction_actual["Predicted Probability"] = possibility(prediction_actual["Predicted Score"], high_threshold, mod_threshold)
+    prediction_actual["Predicted Outcome"] = np.where(prediction_actual["Predicted Score"] > mod_threshold, "RENEWED", "NOT RENEWED")
     prediction_actual["Actual Outcome"] = np.where(history_outcome.loc[history_known_mask].reset_index(drop=True).eq(1), "RENEWED", "NOT RENEWED")
     prediction_actual["Prediction Result"] = np.where(prediction_actual["Predicted Outcome"].eq(prediction_actual["Actual Outcome"]), "CORRECT", "MISS")
     m_col, m_src = extract_month_year_df(prediction_actual)
     prediction_actual["Month"] = m_col
     prediction_actual["Month Source"] = m_src
-
-mode_col, _ = st.columns([2, 4])
-score_view = mode_col.selectbox(
-    "⚖️ Manual vs Logistic View",
-    ["Manual Only", "Logistic Only", "Combined (50/50)"],
-    index=2,
-)
 
 base = weighted_score(cc, MANUAL_WEIGHTS)
 gap = first_numeric(current, ["Days Since Last Completed Call", "Days Since Last Completed Call at Plan End"])
@@ -675,18 +739,18 @@ scored["Manual Base Score Before Penalty"] = base.round(1)
 scored["Call Gap Penalty"] = cp
 scored["Device Penalty"] = dp
 scored["Manual Renewal Score"] = manual.round(1)
-scored["Manual Possibility"] = possibility(manual)
+scored["Manual Possibility"] = possibility(manual, high_threshold, mod_threshold)
 scored["Logistic Model Score"] = logistic.round(1)
-scored["Logistic Possibility"] = possibility(logistic)
-scored["Logistic Prediction"] = logistic_label(logistic)
+scored["Logistic Possibility"] = possibility(logistic, high_threshold, mod_threshold)
+scored["Logistic Prediction"] = logistic_label(logistic, high_threshold, mod_threshold)
 scored["Combined Renewal Score"] = combined.round(1)
 scored["Final Renewal Score"] = active_score.round(1)
-scored["Final Renewal Possibility"] = possibility(active_score)
+scored["Final Renewal Possibility"] = possibility(active_score, high_threshold, mod_threshold)
 scored["Caller"] = scored.apply(decide_caller, axis=1)
 scored["Caller Role"] = scored.apply(determine_caller_role, axis=1)
 scored["Positive Highlights"] = scored.apply(positive_highlights, axis=1)
 scored["Risk Factors"] = scored.apply(risk_factors, axis=1)
-scored["Suggested Renewal Pitch"] = scored.apply(suggested_pitch, axis=1)
+scored["Suggested Renewal Pitch"] = scored.apply(lambda r: suggested_pitch(r, high_threshold, mod_threshold), axis=1)
 scored["_Patient_Key"] = normalize_identifier(scored.get("Identifier", pd.Series("", index=scored.index)))
 scored = scored.merge(reasons, on="_Patient_Key", how="left")
 scored["Reason"] = scored["Reason"].fillna("").astype(str).str.strip()
@@ -876,8 +940,13 @@ with t4:
     mc1.metric("Training Rows", model["training_rows"])
     mc2.metric("Renewed Rows", model["renewed_rows"])
     mc3.metric("Not Renewed Rows", model["not_renewed_rows"])
-    mc4.metric("Accuracy", f"{model['accuracy']:.1f}%")
-    mc5.metric("ROC AUC", f"{model['auc']:.3f}")
+    mc4.metric("5-Fold CV Accuracy", f"{model['accuracy']:.1f}%")
+    mc5.metric("5-Fold CV ROC AUC", f"{model['auc']:.3f}")
+    if model["not_renewed_rows"] < 25:
+        st.warning(
+            f"Historical dataset mein 'Not Renewed' (0) rows sirf {model['not_renewed_rows']} hain jabki 'Renewed' (1) {model['renewed_rows']} hain. "
+            "Jab negative examples kam hote hain, tab model scores low side par bhi push ho sakte hain."
+        )
     coef_df = pd.DataFrame({
         "Feature": MODEL_FEATURES,
         "Weight": model["coefficients"][1:],
@@ -935,13 +1004,19 @@ with t5:
         s0, s1, s2, s3, s4 = st.columns(5)
         s0.metric("Total Actually Renewed", total_actual_renewed, delta=f"out of {len(pa_month_df)} records")
         s1.metric("Pred Not Renewed → Renewed", pred_not_renewed_actual_renewed, delta="missed non-renewals")
-        s2.metric("High → Actually Renewed", f"{h_ren} / {h_tot}", delta=f"{h_pct:.1f}% renewed")
-        s3.metric("Medium (>60%) → Renewed", f"{m_ren} / {m_tot}", delta=f"{m_pct:.1f}% renewed")
-        s4.metric("Low (≤60%) → Renewed", f"{l_ren} / {l_tot}", delta=f"{l_pct:.1f}% renewed")
+        s2.metric(f"High (≥{high_threshold}%) → Renewed", f"{h_ren} / {h_tot}", delta=f"{h_pct:.1f}% renewed")
+        s3.metric(f"Medium (>{mod_threshold}%) → Renewed", f"{m_ren} / {m_tot}", delta=f"{m_pct:.1f}% renewed")
+        s4.metric(f"Low (≤{mod_threshold}%) → Renewed", f"{l_ren} / {l_tot}", delta=f"{l_pct:.1f}% renewed")
+
+        if l_pnr_ar > 0:
+            st.error(
+                f"Model Alert: {l_pnr_ar} patients ko LOW (≤{mod_threshold}%) predict kiya gaya tha lekin wo actually RENEW ho gaye. "
+                "Upar 'MODERATE Cutoff' slider kam karke ya historical negative data enrich karke threshold calibrate kiya ja sakta hai."
+            )
 
         summary_rows = [
             {
-                "Logistic Level": "HIGH (≥75%)",
+                "Logistic Level": f"HIGH (≥{high_threshold}%)",
                 "Total Predicted": h_tot,
                 "Pred Renewed": h_pr,
                 "Pred Not Renewed": h_pnr,
@@ -951,7 +1026,7 @@ with t5:
                 "Actual Renewal %": round(h_pct, 1),
             },
             {
-                "Logistic Level": "MEDIUM / MODERATE (>60% to <75%)",
+                "Logistic Level": f"MEDIUM / MODERATE (>{mod_threshold}% to <{high_threshold}%)",
                 "Total Predicted": m_tot,
                 "Pred Renewed": m_pr,
                 "Pred Not Renewed": m_pnr,
@@ -961,7 +1036,7 @@ with t5:
                 "Actual Renewal %": round(m_pct, 1),
             },
             {
-                "Logistic Level": "LOW (≤60%)",
+                "Logistic Level": f"LOW (≤{mod_threshold}%)",
                 "Total Predicted": l_tot,
                 "Pred Renewed": l_pr,
                 "Pred Not Renewed": l_pnr,
@@ -973,69 +1048,4 @@ with t5:
         ]
         st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
 
-        pa_view = pa_month_df.copy()
-        if selected_level != "All":
-            pa_view = pa_view[pa_view["Predicted Probability"].eq(selected_level)]
-        if selected_res != "All":
-            pa_view = pa_view[pa_view["Prediction Result"].eq(selected_res)]
-
-        pa_cols = [
-            c for c in [
-                "Month", "Month Source", "Identifier", "Patient Name", "Predicted Score",
-                "Predicted Probability", "Predicted Outcome", "Actual Outcome", "Prediction Result"
-            ] if c in pa_view.columns
-        ]
-        st.dataframe(pa_view[pa_cols], use_container_width=True, hide_index=True)
-
-with t6:
-    st.subheader("📊 Component Scores")
-    comp_cols = ["Identifier", "Patient Name"] + [f"{f} Component Score" for f in FACTORS] + [
-        "Manual Base Score Before Penalty", "Call Gap Penalty", "Device Penalty",
-        "Manual Renewal Score", "Logistic Model Score", "Combined Renewal Score", "Final Renewal Score"
-    ]
-    available_cols = [c for c in comp_cols if c in call_list.columns]
-    st.dataframe(call_list[available_cols], use_container_width=True, hide_index=True)
-
-with t7:
-    st.subheader("✉️ Send Report Email")
-    with st.form("report_email_form"):
-        api_key = st.text_input("SendGrid API Key", type="password", value=os.getenv("SENDGRID_API_KEY", ""))
-        sender = st.text_input("Sender", value=DEFAULT_REPORT_SENDER)
-        recipients = st.text_input("To", value=DEFAULT_REPORT_RECIPIENTS)
-        cc = st.text_input("CC", value="")
-        bcc = st.text_input("BCC", value=DEFAULT_REPORT_BCC)
-        reason_form_url = st.text_input("Reason Form URL", value=DEFAULT_REASON_FORM_URL)
-        subject = st.text_input("Subject", value=f"Lyfe Renewal Intelligence Report - {TODAY}")
-        send_btn = st.form_submit_button("Send Email")
-
-    if send_btn:
-        to_list = parse_email_list(recipients)
-        cc_list = parse_email_list(cc)
-        bcc_list = parse_email_list(bcc)
-        renewed_cnt = int((~notrenewed).sum())
-        if not api_key.strip():
-            st.error("SendGrid API key missing.")
-        elif not is_valid_email(sender):
-            st.error("Invalid sender email.")
-        elif not to_list:
-            st.error("Invalid recipient email.")
-        else:
-            try:
-                xl_data = renewal_report_excel(call_list, pending, received)
-                html_txt = build_report_html(call_df=call_list, pending_df=pending, received_df=received, renewed_count=renewed_cnt, reason_form_url=reason_form_url)
-                msg = create_report_email(
-                    sender=sender.strip(),
-                    recipients=to_list,
-                    cc_list=cc_list,
-                    bcc_list=bcc_list,
-                    subject=subject.strip(),
-                    html_body=html_txt,
-                    attachment_bytes=xl_data,
-                    attachment_name=f"Lyfe_Renewal_Report_{TODAY}.xlsx",
-                )
-                all_to = list(dict.fromkeys(to_list + cc_list + bcc_list))
-                with connect_sendgrid(api_key) as srv:
-                    srv.sendmail(sender.strip(), all_to, msg.as_string())
-                st.success(f"Email sent to {', '.join(to_list)}")
-            except Exception as ex:
-                st.error(f"Error sending email: {ex}")
+        low_missed_df = pa_month_df
