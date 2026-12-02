@@ -323,26 +323,64 @@ def risk_factors(row):
     return "; ".join(parts) if parts else "No major risk flag"
 
 
+def _fmt_date(val):
+    dt = pd.to_datetime(val, errors="coerce")
+    return dt.strftime("%d-%b-%Y") if pd.notna(dt) else ""
+
+
+def _is_increased(row, red_col, trend_col):
+    red_val = num(row, red_col)
+    if pd.notna(red_val) and red_val < 0:
+        return True, abs(float(red_val))
+    trend_txt = str(row.get(trend_col, "") or "").strip().upper()
+    if any(k in trend_txt for k in ["INCREASED", "GAINED", "DETERIORATED"]):
+        return True, None
+    return False, None
+
+
 def not_suggested_simple(row):
     notes = []
+
+    w_inc, w_amt = _is_increased(row, "Weight Reduction (kg)", "Weight Trend")
+    if w_inc:
+        notes.append(f"Weight gain (+{w_amt:.1f} kg)" if w_amt is not None else "Weight gain")
+
+    h_inc, h_amt = _is_increased(row, "HbA1c Reduction from Initial", "HbA1c Trend")
+    if h_inc:
+        notes.append(f"HbA1c gain (+{h_amt:.1f})" if h_amt is not None else "HbA1c gain")
+
+    s_inc, _ = _is_increased(row, "SBP Reduction from Initial", "SBP Trend")
+    if s_inc:
+        notes.append("SBP increased")
+
+    l_inc, _ = _is_increased(row, "LDL Reduction from Initial", "LDL Trend")
+    if l_inc:
+        notes.append("LDL increased")
+
     gap_days = num(row, "Days Since Last Completed Call")
+    last_call_str = _fmt_date(row.get("Last Completed Call Date"))
     if pd.isna(gap_days):
-        notes.append("Call date missing")
+        notes.append(f"Last call date missing ({last_call_str})" if last_call_str else "Last call date missing")
     elif gap_days > 30:
-        notes.append(f"Call gap {int(round(gap_days))} days")
+        if last_call_str:
+            notes.append(f"Last call {last_call_str} ({int(round(gap_days))}d ago)")
+        else:
+            notes.append(f"Last call {int(round(gap_days))}d ago")
+
+    ct_sch = num(row, "CT Calls Scheduled", 0)
+    ct_comp = num(row, "CT Calls Completed", 0)
+    if ct_sch <= 0 and ct_comp <= 0:
+        notes.append("Not doing CT")
+
+    psy_sch = num(row, "Psychotherapist Sessions Scheduled", 0)
+    psy_comp = num(row, "Psychotherapist Sessions Completed", 0)
+    if psy_sch <= 0 and psy_comp <= 0:
+        notes.append("Not doing Psychotherapy")
 
     devices = num(row, "Vital Devices Available", num(row, "Active Device Count", 0))
     vitals = num(row, "Total Relevant Vitals - Last 30 Days", 0)
     if devices > 0 and vitals == 0:
         notes.append("No vitals in last 30 days")
-
-    low_parts = []
-    for f in FACTORS:
-        val = num(row, f"{f} Component Score")
-        if pd.notna(val) and val < 50:
-            low_parts.append(f"{f} ({val:.0f})")
-    if low_parts:
-        notes.append(f"Low engagement: {', '.join(low_parts)}")
 
     if str(row.get("Escalation Status", "") or "").strip() == "Escalation":
         notes.append("Active escalation")
@@ -794,11 +832,23 @@ with t3:
                 unsafe_allow_html=True,
             )
 
-        st.markdown("### 📋 Patient context")
+        plan_label = str(row.get("Current Plan Name", "") or "").strip()
+        ctx_left, ctx_right = st.columns([3, 2])
+        with ctx_left:
+            st.markdown("### 📋 Patient context")
+        with ctx_right:
+            if plan_label:
+                st.markdown(
+                    f"<div style='text-align:right;padding-top:14px;font-weight:600;color:#1f2937'>"
+                    f"Plan Name: {plan_label}"
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
+
         detail_sections = {
             "📅 Plan & Renewal": [
                 "Source", "Email", "Caller", "Caller Role", "HC Name", "LCM Name",
-                "Current Plan Duration",
+                "Current Plan Name", "Current Plan Duration",
                 "Subscription Start Date", "Subscription End Date", "Days Remaining",
                 "Days to / Since Plan Expiry", "Renewal Status", "Actual Renewal Date",
                 "Renewal Invoice Date", "Next Plan Name", "Next Plan Start Date", "Next Plan End Date",
@@ -912,9 +962,14 @@ with t5:
             pa_month_df = pa_month_df[pa_month_df["Month"].eq(selected_month)]
 
         total_actual_renewed = int(pa_month_df["Actual Outcome"].eq("RENEWED").sum())
-        pred_not_renewed_actual_renewed = int(
+        caught_renewed = int(
+            pa_month_df["Predicted Outcome"].eq("RENEWED").mul(pa_month_df["Actual Outcome"].eq("RENEWED")).sum()
+        )
+        missed_renewed = int(
             pa_month_df["Predicted Outcome"].eq("NOT RENEWED").mul(pa_month_df["Actual Outcome"].eq("RENEWED")).sum()
         )
+        catch_pct = (caught_renewed / total_actual_renewed * 100) if total_actual_renewed > 0 else 0.0
+        miss_pct = (missed_renewed / total_actual_renewed * 100) if total_actual_renewed > 0 else 0.0
 
         def level_stats(df_sub):
             total_pred = len(df_sub)
@@ -925,19 +980,20 @@ with t5:
             ) if total_pred > 0 else 0
             act_ren = int(df_sub["Actual Outcome"].eq("RENEWED").sum()) if total_pred > 0 else 0
             act_not_ren = int(df_sub["Actual Outcome"].eq("NOT RENEWED").sum()) if total_pred > 0 else 0
-            pct = (act_ren / total_pred * 100) if total_pred > 0 else 0.0
-            return total_pred, pred_ren, pred_not_ren, pred_nr_act_r, act_ren, act_not_ren, pct
+            share_of_renewers_pct = (act_ren / total_actual_renewed * 100) if total_actual_renewed > 0 else 0.0
+            level_ren_pct = (act_ren / total_pred * 100) if total_pred > 0 else 0.0
+            return total_pred, pred_ren, pred_not_ren, pred_nr_act_r, act_ren, act_not_ren, share_of_renewers_pct, level_ren_pct
 
-        h_tot, h_pr, h_pnr, h_pnr_ar, h_ren, h_not, h_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("HIGH")])
-        m_tot, m_pr, m_pnr, m_pnr_ar, m_ren, m_not, m_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("MODERATE")])
-        l_tot, l_pr, l_pnr, l_pnr_ar, l_ren, l_not, l_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("LOW")])
+        h_tot, h_pr, h_pnr, h_pnr_ar, h_ren, h_not, h_share, h_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("HIGH")])
+        m_tot, m_pr, m_pnr, m_pnr_ar, m_ren, m_not, m_share, m_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("MODERATE")])
+        l_tot, l_pr, l_pnr, l_pnr_ar, l_ren, l_not, l_share, l_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("LOW")])
 
         s0, s1, s2, s3, s4 = st.columns(5)
-        s0.metric("Total Actually Renewed", total_actual_renewed, delta=f"out of {len(pa_month_df)} records")
-        s1.metric("Pred Not Renewed → Renewed", pred_not_renewed_actual_renewed, delta="missed non-renewals")
-        s2.metric("High → Actually Renewed", f"{h_ren} / {h_tot}", delta=f"{h_pct:.1f}% renewed")
-        s3.metric("Medium (>60%) → Renewed", f"{m_ren} / {m_tot}", delta=f"{m_pct:.1f}% renewed")
-        s4.metric("Low (≤60%) → Renewed", f"{l_ren} / {l_tot}", delta=f"{l_pct:.1f}% renewed")
+        s0.metric("Actually Renewed", total_actual_renewed, delta=f"out of {len(pa_month_df)} records")
+        s1.metric("Caught Renewed %", f"{catch_pct:.1f}%", delta=f"{caught_renewed} / {total_actual_renewed} caught")
+        s2.metric("Missed Renewed %", f"{miss_pct:.1f}%", delta=f"{missed_renewed} / {total_actual_renewed} not caught")
+        s3.metric("High → Renewed", f"{h_ren} / {h_tot}", delta=f"{h_share:.1f}% of renewed")
+        s4.metric("Medium (>60%) → Renewed", f"{m_ren} / {m_tot}", delta=f"{m_share:.1f}% of renewed")
 
         summary_rows = [
             {
@@ -948,7 +1004,8 @@ with t5:
                 "Pred Not Renewed → Actually Renewed": h_pnr_ar,
                 "Actually Renewed": h_ren,
                 "Actual Not Renewed": h_not,
-                "Actual Renewal %": round(h_pct, 1),
+                "% of All Renewers": round(h_share, 1),
+                "Level Renewal %": round(h_pct, 1),
             },
             {
                 "Logistic Level": "MEDIUM / MODERATE (>60% to <75%)",
@@ -958,7 +1015,8 @@ with t5:
                 "Pred Not Renewed → Actually Renewed": m_pnr_ar,
                 "Actually Renewed": m_ren,
                 "Actual Not Renewed": m_not,
-                "Actual Renewal %": round(m_pct, 1),
+                "% of All Renewers": round(m_share, 1),
+                "Level Renewal %": round(m_pct, 1),
             },
             {
                 "Logistic Level": "LOW (≤60%)",
@@ -968,7 +1026,8 @@ with t5:
                 "Pred Not Renewed → Actually Renewed": l_pnr_ar,
                 "Actually Renewed": l_ren,
                 "Actual Not Renewed": l_not,
-                "Actual Renewal %": round(l_pct, 1),
+                "% of All Renewers": round(l_share, 1),
+                "Level Renewal %": round(l_pct, 1),
             },
         ]
         st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
