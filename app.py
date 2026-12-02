@@ -227,7 +227,7 @@ def num(row, col, default=np.nan):
     return default if pd.isna(v) else v
 
 
-def extract_month_series(df):
+def extract_month_year_series(df):
     candidate_cols = [
         "Actual Renewal Date", "Subscription End Date", "Next Plan Start Date",
         "Renewal Call 3 Date", "Renewal Call 2 Date", "Renewal Call 1 Date",
@@ -237,12 +237,12 @@ def extract_month_series(df):
         if col in df.columns:
             dt = pd.to_datetime(df[col], errors="coerce")
             if dt.notna().any():
-                return dt.dt.to_period("M").astype(str)
+                return dt.dt.strftime("%b %Y").fillna("")
     for col in df.columns:
         if "date" in col.lower() or "month" in col.lower():
             dt = pd.to_datetime(df[col], errors="coerce")
             if dt.notna().any():
-                return dt.dt.to_period("M").astype(str)
+                return dt.dt.strftime("%b %Y").fillna("")
     return pd.Series("", index=df.index, dtype=str)
 
 
@@ -642,7 +642,7 @@ if not prediction_actual.empty:
     prediction_actual["Predicted Outcome"] = np.where(prediction_actual["Predicted Score"] >= 50, "RENEWED", "NOT RENEWED")
     prediction_actual["Actual Outcome"] = np.where(history_outcome.loc[history_known_mask].reset_index(drop=True).eq(1), "RENEWED", "NOT RENEWED")
     prediction_actual["Prediction Result"] = np.where(prediction_actual["Predicted Outcome"].eq(prediction_actual["Actual Outcome"]), "CORRECT", "MISS")
-    prediction_actual["Month"] = extract_month_series(prediction_actual)
+    prediction_actual["Month"] = extract_month_year_series(prediction_actual)
 
 mode_col, _ = st.columns([2, 4])
 score_view = mode_col.selectbox(
@@ -891,31 +891,49 @@ with t5:
     if prediction_actual.empty:
         st.info("No historical records with known Renewal Outcome found.")
     else:
-        available_months = sorted([m_val for m_val in prediction_actual["Month"].dropna().unique() if str(m_val).strip()])
+        month_dt_map = {}
+        for m_str in prediction_actual["Month"].dropna().unique():
+            m_clean = str(m_str).strip()
+            if m_clean:
+                try:
+                    month_dt_map[m_clean] = datetime.strptime(m_clean, "%b %Y")
+                except ValueError:
+                    month_dt_map[m_clean] = datetime.min
+        available_months = sorted(month_dt_map.keys(), key=lambda x: month_dt_map[x], reverse=True)
+
         f_col1, f_col2, f_col3 = st.columns(3)
-        selected_month = f_col1.selectbox("📅 Select Month", ["All Months"] + available_months)
-        selected_level = f_col2.selectbox("📊 Probability Level", ["All", "HIGH", "MODERATE", "LOW"])
+        selected_month = f_col1.selectbox("📅 Select Month & Year", ["All Months"] + available_months)
+        selected_level = f_col2.selectbox("📊 Logistic Level", ["All", "HIGH", "MODERATE", "LOW"])
         selected_res = f_col3.selectbox("✅ Prediction Result", ["All", "CORRECT", "MISS"])
 
-        pa_view = prediction_actual.copy()
+        pa_month_df = prediction_actual.copy()
         if selected_month != "All Months":
-            pa_view = pa_view[pa_view["Month"].eq(selected_month)]
+            pa_month_df = pa_month_df[pa_month_df["Month"].eq(selected_month)]
 
-        def bucket_summary(df_sub, label_name):
-            pred_cnt = len(df_sub)
-            act_ren = int(df_sub["Actual Outcome"].eq("RENEWED").sum()) if pred_cnt > 0 else 0
-            rate = (act_ren / pred_cnt * 100) if pred_cnt > 0 else 0.0
-            return f"{act_ren} / {pred_cnt} ({rate:.1f}%)"
+        def level_stats(df_sub):
+            total_pred = len(df_sub)
+            act_ren = int(df_sub["Actual Outcome"].eq("RENEWED").sum()) if total_pred > 0 else 0
+            act_not_ren = int(df_sub["Actual Outcome"].eq("NOT RENEWED").sum()) if total_pred > 0 else 0
+            pct = (act_ren / total_pred * 100) if total_pred > 0 else 0.0
+            return total_pred, act_ren, act_not_ren, pct
 
-        h_df = pa_view[pa_view["Predicted Probability"].eq("HIGH")]
-        m_df = pa_view[pa_view["Predicted Probability"].eq("MODERATE")]
-        l_df = pa_view[pa_view["Predicted Probability"].eq("LOW")]
+        h_tot, h_ren, h_not, h_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("HIGH")])
+        m_tot, m_ren, m_not, m_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("MODERATE")])
+        l_tot, l_ren, l_not, l_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("LOW")])
 
         s1, s2, s3 = st.columns(3)
-        s1.metric("High → Actual Renewed", bucket_summary(h_df, "HIGH"))
-        s2.metric("Moderate → Actual Renewed", bucket_summary(m_df, "MODERATE"))
-        s3.metric("Low → Actual Renewed", bucket_summary(l_df, "LOW"))
+        s1.metric("High → Actually Renewed", f"{h_ren} / {h_tot}", delta=f"{h_pct:.1f}% renewed")
+        s2.metric("Medium → Actually Renewed", f"{m_ren} / {m_tot}", delta=f"{m_pct:.1f}% renewed")
+        s3.metric("Low → Actually Renewed", f"{l_ren} / {l_tot}", delta=f"{l_pct:.1f}% renewed")
 
+        summary_rows = [
+            {"Logistic Level": "HIGH (≥75%)", "Total Predicted": h_tot, "Actually Renewed": h_ren, "Not Renewed": h_not, "Actual Renewal %": round(h_pct, 1)},
+            {"Logistic Level": "MEDIUM / MODERATE (60–75%)", "Total Predicted": m_tot, "Actually Renewed": m_ren, "Not Renewed": m_not, "Actual Renewal %": round(m_pct, 1)},
+            {"Logistic Level": "LOW (≤60%)", "Total Predicted": l_tot, "Actually Renewed": l_ren, "Not Renewed": l_not, "Actual Renewal %": round(l_pct, 1)},
+        ]
+        st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
+
+        pa_view = pa_month_df.copy()
         if selected_level != "All":
             pa_view = pa_view[pa_view["Predicted Probability"].eq(selected_level)]
         if selected_res != "All":
