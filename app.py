@@ -129,6 +129,22 @@ def build_components(df, historical=False):
     return c, available, recent
 
 
+def compute_manual_score(df, comp, avail, rec):
+    base_s = weighted_score(comp, MANUAL_WEIGHTS)
+    gap_s = first_numeric(df, ["Days Since Last Completed Call", "Days Since Last Completed Call at Plan End"])
+    if gap_s.isna().all() and "Last Completed Call Date" in df.columns:
+        gap_s = (pd.Timestamp.today().normalize() - pd.to_datetime(df["Last Completed Call Date"], errors="coerce").dt.normalize()).dt.days
+    gap_s = gap_s.clip(lower=0)
+    cp_s = pd.Series(0.0, index=df.index)
+    cp_s[gap_s.between(31, 60)] = 2
+    cp_s[gap_s.between(61, 90)] = 5
+    cp_s[gap_s > 90] = 8
+    cp_s[gap_s.isna()] = 10
+    dp_s = ((avail > 0) & (rec <= 0)).astype(float) * 15
+    man_s = (base_s - cp_s - dp_s).clip(0, 100)
+    return base_s, cp_s, dp_s, man_s
+
+
 def weighted_score(components, weights):
     total = pd.Series(0.0, index=components.index)
     for factor, weight in weights.items():
@@ -679,7 +695,7 @@ for df in [current, history]:
 escalations = pd.concat([prepare_escalation(whats, "WhatsApp"), prepare_escalation(mail, "Mail")], ignore_index=True)
 reasons = prepare_reason_data(reason)
 cc, devices, vitals = build_components(current)
-hc, _, _ = build_components(history, True)
+hc, h_devices, h_vitals = build_components(history, True)
 
 try:
     model = train_logistic(history, hc)
@@ -688,12 +704,26 @@ except Exception as e:
     st.exception(e)
     st.stop()
 
+mode_col, _ = st.columns([2, 4])
+score_view = mode_col.selectbox(
+    "⚖️ Manual vs Logistic View",
+    ["Manual Only", "Logistic Only", "Combined (50/50)"],
+    index=2,
+)
+
+_, _, _, h_manual = compute_manual_score(history, hc, h_devices, h_vitals)
+h_logistic = predict(history, hc, model).clip(0, 100)
+h_combined = (h_manual * MANUAL_FINAL_WEIGHT + h_logistic * LOGISTIC_FINAL_WEIGHT).clip(0, 100)
+h_active_score = h_manual if score_view == "Manual Only" else h_logistic if score_view == "Logistic Only" else h_combined
+
 history_outcome = renewal_outcome(history)
 history_known_mask = history_outcome.isin([0, 1])
 prediction_actual = history.loc[history_known_mask].copy().reset_index(drop=True)
-prediction_actual_components = hc.loc[history_known_mask].copy().reset_index(drop=True)
 if not prediction_actual.empty:
-    prediction_actual["Predicted Score"] = predict(prediction_actual, prediction_actual_components, model).clip(0, 100).round(1)
+    active_hist_s = h_active_score.loc[history_known_mask].reset_index(drop=True)
+    prediction_actual["Manual Score"] = h_manual.loc[history_known_mask].reset_index(drop=True).round(1)
+    prediction_actual["Logistic Score"] = h_logistic.loc[history_known_mask].reset_index(drop=True).round(1)
+    prediction_actual["Predicted Score"] = active_hist_s.clip(0, 100).round(1)
     prediction_actual["Predicted Probability"] = possibility(prediction_actual["Predicted Score"])
     prediction_actual["Predicted Outcome"] = np.where(prediction_actual["Predicted Score"] > MODERATE_THRESHOLD, "RENEWED", "NOT RENEWED")
     prediction_actual["Actual Outcome"] = np.where(history_outcome.loc[history_known_mask].reset_index(drop=True).eq(1), "RENEWED", "NOT RENEWED")
@@ -702,25 +732,7 @@ if not prediction_actual.empty:
     prediction_actual["Month"] = m_col
     prediction_actual["Month Source"] = m_src
 
-mode_col, _ = st.columns([2, 4])
-score_view = mode_col.selectbox(
-    "⚖️ Manual vs Logistic View",
-    ["Manual Only", "Logistic Only", "Combined (50/50)"],
-    index=2,
-)
-
-base = weighted_score(cc, MANUAL_WEIGHTS)
-gap = first_numeric(current, ["Days Since Last Completed Call", "Days Since Last Completed Call at Plan End"])
-if gap.isna().all() and "Last Completed Call Date" in current.columns:
-    gap = (pd.Timestamp.today().normalize() - pd.to_datetime(current["Last Completed Call Date"], errors="coerce").dt.normalize()).dt.days
-gap = gap.clip(lower=0)
-cp = pd.Series(0.0, index=current.index)
-cp[gap.between(31, 60)] = 2
-cp[gap.between(61, 90)] = 5
-cp[gap > 90] = 8
-cp[gap.isna()] = 10
-dp = ((devices > 0) & (vitals <= 0)).astype(float) * 15
-manual = (base - cp - dp).clip(0, 100)
+base, cp, dp, manual = compute_manual_score(current, cc, devices, vitals)
 logistic = predict(current, cc, model).clip(0, 100)
 combined = (manual * MANUAL_FINAL_WEIGHT + logistic * LOGISTIC_FINAL_WEIGHT).clip(0, 100)
 active_score = manual if score_view == "Manual Only" else logistic if score_view == "Logistic Only" else combined
@@ -956,7 +968,8 @@ with t4:
     st.dataframe(coef_df, use_container_width=True, hide_index=True)
 
 with t5:
-    st.subheader("🎯 Historical Prediction vs Actual")
+    mode_tag = "Manual" if score_view == "Manual Only" else "Logistic" if score_view == "Logistic Only" else "Combined"
+    st.subheader(f"🎯 Historical Prediction vs Actual ({mode_tag})")
     if prediction_actual.empty:
         st.info("No historical records with known Renewal Outcome found.")
     else:
@@ -973,7 +986,7 @@ with t5:
 
         f_col1, f_col2, f_col3 = st.columns(3)
         selected_month = f_col1.selectbox("📅 Select Month & Year", ["All Months"] + available_months, index=default_month_idx)
-        selected_level = f_col2.selectbox("📊 Logistic Level", ["All", "HIGH", "MODERATE", "LOW"])
+        selected_level = f_col2.selectbox(f"📊 {mode_tag} Level", ["All", "HIGH", "MODERATE", "LOW"])
         selected_res = f_col3.selectbox("✅ Prediction Result", ["All", "CORRECT", "MISS"])
 
         pa_month_df = prediction_actual.copy()
@@ -1016,7 +1029,7 @@ with t5:
 
         summary_rows = [
             {
-                "Logistic Level": "HIGH (≥75%)",
+                f"{mode_tag} Level": "HIGH (≥75%)",
                 "Total Predicted": h_tot,
                 "Pred Renewed": h_pr,
                 "Pred Not Renewed": h_pnr,
@@ -1027,7 +1040,7 @@ with t5:
                 "Level Renewal %": round(h_pct, 1),
             },
             {
-                "Logistic Level": "MEDIUM / MODERATE (>60% to <75%)",
+                f"{mode_tag} Level": "MEDIUM / MODERATE (>60% to <75%)",
                 "Total Predicted": m_tot,
                 "Pred Renewed": m_pr,
                 "Pred Not Renewed": m_pnr,
@@ -1038,7 +1051,7 @@ with t5:
                 "Level Renewal %": round(m_pct, 1),
             },
             {
-                "Logistic Level": "LOW (≤60%)",
+                f"{mode_tag} Level": "LOW (≤60%)",
                 "Total Predicted": l_tot,
                 "Pred Renewed": l_pr,
                 "Pred Not Renewed": l_pnr,
@@ -1059,7 +1072,8 @@ with t5:
 
         pa_cols = [
             c for c in [
-                "Month", "Month Source", "Identifier", "Patient Name", "Predicted Score",
+                "Month", "Month Source", "Identifier", "Patient Name",
+                "Manual Score", "Logistic Score", "Predicted Score",
                 "Predicted Probability", "Predicted Outcome", "Actual Outcome", "Prediction Result"
             ] if c in pa_view.columns
         ]
