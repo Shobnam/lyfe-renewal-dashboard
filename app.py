@@ -328,34 +328,49 @@ def _fmt_date(val):
     return dt.strftime("%d-%b-%Y") if pd.notna(dt) else ""
 
 
-def _is_increased(row, red_col, trend_col):
+def _fmt_num(val):
+    f = float(val)
+    return f"{f:.1f}".rstrip("0").rstrip(".")
+
+
+def _vital_increase_note(row, label, unit, red_col, init_col, curr_col, trend_col):
     red_val = num(row, red_col)
-    if pd.notna(red_val) and red_val < 0:
-        return True, abs(float(red_val))
+    init_val = num(row, init_col)
+    curr_val = num(row, curr_col)
     trend_txt = str(row.get(trend_col, "") or "").strip().upper()
+
+    inc_amount = None
+    if pd.notna(red_val) and red_val < 0:
+        inc_amount = abs(float(red_val))
+    elif pd.notna(init_val) and pd.notna(curr_val) and curr_val > init_val:
+        inc_amount = float(curr_val - init_val)
+
+    range_str = ""
+    if pd.notna(init_val) and pd.notna(curr_val):
+        range_str = f" ({_fmt_num(init_val)} → {_fmt_num(curr_val)}{(' ' + unit) if unit else ''})"
+
+    if inc_amount is not None:
+        unit_str = f" {unit}" if unit else ""
+        return f"{label} increased by +{_fmt_num(inc_amount)}{unit_str}{range_str}"
+
     if any(k in trend_txt for k in ["INCREASED", "GAINED", "DETERIORATED"]):
-        return True, None
-    return False, None
+        return f"{label} increased{range_str}"
+
+    return None
 
 
 def not_suggested_simple(row):
     notes = []
 
-    w_inc, w_amt = _is_increased(row, "Weight Reduction (kg)", "Weight Trend")
-    if w_inc:
-        notes.append(f"Weight gain (+{w_amt:.1f} kg)" if w_amt is not None else "Weight gain")
-
-    h_inc, h_amt = _is_increased(row, "HbA1c Reduction from Initial", "HbA1c Trend")
-    if h_inc:
-        notes.append(f"HbA1c gain (+{h_amt:.1f})" if h_amt is not None else "HbA1c gain")
-
-    s_inc, _ = _is_increased(row, "SBP Reduction from Initial", "SBP Trend")
-    if s_inc:
-        notes.append("SBP increased")
-
-    l_inc, _ = _is_increased(row, "LDL Reduction from Initial", "LDL Trend")
-    if l_inc:
-        notes.append("LDL increased")
+    for label, unit, red_col, init_col, curr_col, trend_col in [
+        ("Weight", "kg", "Weight Reduction (kg)", "Initial Active Weight (kg)", "Latest Active Weight (kg)", "Weight Trend"),
+        ("SBP", "mmHg", "SBP Reduction from Initial", "Initial SBP", "Current SBP", "SBP Trend"),
+        ("HbA1c", "", "HbA1c Reduction from Initial", "Initial HbA1c", "Current HbA1c", "HbA1c Trend"),
+        ("LDL", "", "LDL Reduction from Initial", "Initial LDL", "Current LDL", "LDL Trend"),
+    ]:
+        v_note = _vital_increase_note(row, label, unit, red_col, init_col, curr_col, trend_col)
+        if v_note:
+            notes.append(v_note)
 
     gap_days = num(row, "Days Since Last Completed Call")
     last_call_str = _fmt_date(row.get("Last Completed Call Date"))
@@ -370,12 +385,16 @@ def not_suggested_simple(row):
     ct_sch = num(row, "CT Calls Scheduled", 0)
     ct_comp = num(row, "CT Calls Completed", 0)
     if ct_sch <= 0 and ct_comp <= 0:
-        notes.append("Not doing CT")
+        notes.append("CT: 0 scheduled, 0 completed")
+    elif ct_sch > 0 and ct_comp == 0:
+        notes.append(f"CT: {int(round(ct_sch))} scheduled, 0 completed")
 
     psy_sch = num(row, "Psychotherapist Sessions Scheduled", 0)
     psy_comp = num(row, "Psychotherapist Sessions Completed", 0)
     if psy_sch <= 0 and psy_comp <= 0:
-        notes.append("Not doing Psychotherapy")
+        notes.append("Psychotherapy: 0 scheduled, 0 completed")
+    elif psy_sch > 0 and psy_comp == 0:
+        notes.append(f"Psychotherapy: {int(round(psy_sch))} scheduled, 0 completed")
 
     devices = num(row, "Vital Devices Available", num(row, "Active Device Count", 0))
     vitals = num(row, "Total Relevant Vitals - Last 30 Days", 0)
