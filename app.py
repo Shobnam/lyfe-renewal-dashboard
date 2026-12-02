@@ -36,7 +36,7 @@ PENALTIES = {
     "Call Gap More Than 90 Days": 8,
     "No Completed Call": 10,
 }
-HIGH_THRESHOLD, MODERATE_THRESHOLD = 75, 60
+HIGH_THRESHOLD, MODERATE_THRESHOLD = 75, 50
 LEARNING_RATE, TRAINING_ITERATIONS, REGULARIZATION = 0.025, 2200, 0.01
 MANUAL_FINAL_WEIGHT, LOGISTIC_FINAL_WEIGHT = 0.50, 0.50
 HIGH_VITALS_MIN = 10
@@ -47,10 +47,10 @@ DEFAULT_REPORT_BCC = "shobnambegum@lupindigitalhealth.com"
 DEFAULT_REASON_FORM_URL = "https://forms.cloud.microsoft/Pages/ResponsePage.aspx?id=RHkqmy7ptk2euJiamGJvnSQaDfF4EXtJikgdnif6C3FUQkQyUlNIMU5RWjVJOFRNSUw2QzlBMTBSSC4u"
 DATE_COLUMNS = [
     "Subscription Start Date", "Subscription End Date", "Actual Renewal Date",
-    "Next Plan Start Date", "Next Plan End Date", "Renewal Call 1 Date",
-    "Renewal Call 2 Date", "Renewal Call 3 Date", "Last Renewal Call Date",
-    "Last Completed Renewal Call Date", "Last Completed Call Date",
-    "Initial Active Weight Date", "Latest Active Weight Date",
+    "Renewal Invoice Date", "Next Plan Start Date", "Next Plan End Date",
+    "Renewal Call 1 Date", "Renewal Call 2 Date", "Renewal Call 3 Date",
+    "Last Renewal Call Date", "Last Completed Renewal Call Date",
+    "Last Completed Call Date", "Initial Active Weight Date", "Latest Active Weight Date",
     "Initial SBP Date", "Current SBP Date", "Initial LDL Date", "Current LDL Date",
     "Initial HbA1c Date", "Current HbA1c Date", "Latest NPS Date"
 ]
@@ -137,9 +137,7 @@ def weighted_score(components, weights):
 
 
 def model_features(df, c):
-    cols = [
-        c[x].fillna(0).clip(0, 100) for x in FACTORS
-    ] + [
+    cols = [c[x].fillna(0).clip(0, 100) for x in FACTORS] + [
         first_numeric(df, ["Days Since Last Completed Call", "Days Since Last Completed Call at Plan End"], 180).clip(0, 365),
         first_numeric(df, ["Total Relevant Vitals - Last 30 Days", "Vital Readings - Last 30 Days of Plan"], 0).clip(0, 500),
         numeric_series(df, "LCM Calls Completed", 0).fillna(0).clip(0, 50),
@@ -208,13 +206,13 @@ def predict(df, c, m):
 
 
 def possibility(s):
-    return pd.Series(np.select([s >= HIGH_THRESHOLD, s > MODERATE_THRESHOLD], ["HIGH", "MODERATE"], default="LOW"), index=s.index)
+    return pd.Series(np.select([s >= HIGH_THRESHOLD, s >= MODERATE_THRESHOLD], ["HIGH", "MODERATE"], default="LOW"), index=s.index)
 
 
 def logistic_label(s):
     return pd.Series(
         np.select(
-            [s >= HIGH_THRESHOLD, s > MODERATE_THRESHOLD, s >= 30],
+            [s >= HIGH_THRESHOLD, s >= MODERATE_THRESHOLD, s >= 30],
             ["HIGH RENEWAL CHANCE", "MODERATE RENEWAL CHANCE", "LOW RENEWAL CHANCE"],
             default="VERY LOW RENEWAL CHANCE",
         ),
@@ -231,9 +229,10 @@ def extract_month_year_df(df):
     month_series = pd.Series("", index=df.index, dtype=str)
     source_series = pd.Series("", index=df.index, dtype=str)
     candidate_cols = [
-        "Actual Renewal Date", "Subscription End Date", "Next Plan Start Date",
-        "Renewal Call 3 Date", "Renewal Call 2 Date", "Renewal Call 1 Date",
-        "Last Renewal Call Date", "Last Completed Call Date", "Subscription Start Date"
+        "Actual Renewal Date", "Renewal Invoice Date", "Subscription End Date",
+        "Next Plan Start Date", "Renewal Call 3 Date", "Renewal Call 2 Date",
+        "Renewal Call 1 Date", "Last Renewal Call Date", "Last Completed Call Date",
+        "Subscription Start Date"
     ]
     for col in candidate_cols:
         if col in df.columns:
@@ -309,9 +308,11 @@ def risk_factors(row):
     parts = []
     gap = num(row, "Days Since Last Completed Call")
     if pd.isna(gap):
-        parts.append("No completed call date")
-    elif gap > 30:
-        parts.append(f"Last call {int(round(gap))} days ago")
+        parts.append("No completed-call date available")
+    elif gap > 90:
+        parts.append(f"Last completed call {int(round(gap))} days ago")
+    elif gap > 60:
+        parts.append(f"Call gap {int(round(gap))} days")
     devices = num(row, "Vital Devices Available", num(row, "Active Device Count", 0))
     vitals = num(row, "Total Relevant Vitals - Last 30 Days", 0)
     if devices > 0 and vitals == 0:
@@ -352,12 +353,12 @@ def not_suggested_simple(row):
 def suggested_pitch(row):
     name = str(row.get("Patient Name", "patient") or "patient").strip()
     plan = str(row.get("Current Plan Name", "current plan") or "current plan").strip()
-    score_val = num(row, "Final Renewal Score", 0)
+    logistic = num(row, "Logistic Model Score", 0)
     guidance = (
         "Ask for renewal confirmation and next-plan preference."
-        if score_val >= HIGH_THRESHOLD
+        if logistic >= HIGH_THRESHOLD
         else "Reinforce achieved benefits and resolve objections."
-        if score_val > MODERATE_THRESHOLD
+        if logistic >= MODERATE_THRESHOLD
         else "First understand barriers, affordability and service concerns."
     )
     return (
@@ -630,7 +631,6 @@ except Exception as e:
     st.exception(e)
     st.stop()
 
-# Historical prediction vs actual comparison.
 history_outcome = renewal_outcome(history)
 history_known_mask = history_outcome.isin([0, 1])
 prediction_actual = history.loc[history_known_mask].copy().reset_index(drop=True)
@@ -666,7 +666,6 @@ dp = ((devices > 0) & (vitals <= 0)).astype(float) * 15
 manual = (base - cp - dp).clip(0, 100)
 logistic = predict(current, cc, model).clip(0, 100)
 combined = (manual * MANUAL_FINAL_WEIGHT + logistic * LOGISTIC_FINAL_WEIGHT).clip(0, 100)
-
 active_score = manual if score_view == "Manual Only" else logistic if score_view == "Logistic Only" else combined
 
 scored = current.copy()
@@ -802,7 +801,7 @@ with t3:
                 "Current Plan Duration",
                 "Subscription Start Date", "Subscription End Date", "Days Remaining",
                 "Days to / Since Plan Expiry", "Renewal Status", "Actual Renewal Date",
-                "Next Plan Name", "Next Plan Start Date", "Next Plan End Date",
+                "Renewal Invoice Date", "Next Plan Name", "Next Plan Start Date", "Next Plan End Date",
                 "System Renewal Calls Scheduled", "System Renewal Calls Completed",
                 "System Renewal Calls Remaining", "System Renewal Follow Up Status",
                 "Renewal Call 1 Date", "Renewal Call 1 Status", "Renewal Call 1 Subject", "Renewal Call 1 Role",
@@ -933,8 +932,8 @@ with t5:
 
         summary_rows = [
             {"Logistic Level": "HIGH (≥75%)", "Total Predicted": h_tot, "Actually Renewed": h_ren, "Not Renewed": h_not, "Actual Renewal %": round(h_pct, 1)},
-            {"Logistic Level": "MEDIUM / MODERATE (60–75%)", "Total Predicted": m_tot, "Actually Renewed": m_ren, "Not Renewed": m_not, "Actual Renewal %": round(m_pct, 1)},
-            {"Logistic Level": "LOW (≤60%)", "Total Predicted": l_tot, "Actually Renewed": l_ren, "Not Renewed": l_not, "Actual Renewal %": round(l_pct, 1)},
+            {"Logistic Level": "MEDIUM / MODERATE (50–74.9%)", "Total Predicted": m_tot, "Actually Renewed": m_ren, "Not Renewed": m_not, "Actual Renewal %": round(m_pct, 1)},
+            {"Logistic Level": "LOW (<50%)", "Total Predicted": l_tot, "Actually Renewed": l_ren, "Not Renewed": l_not, "Actual Renewal %": round(l_pct, 1)},
         ]
         st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
 
