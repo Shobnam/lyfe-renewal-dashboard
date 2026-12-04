@@ -60,22 +60,31 @@ DATE_COLUMNS = [
 
 # ---------------- GitHub Storage Helpers (Latest Upload Visible to Everyone) ----------------
 
+def _secret_or_env(key, default=""):
+    val = ""
+    try:
+        if hasattr(st, "secrets") and key in st.secrets:
+            val = st.secrets[key]
+    except Exception:
+        val = ""
+    if not val:
+        val = os.getenv(key, default)
+    return str(val or "").strip().strip('"').strip("'")
+
+
 def get_github_config():
-    secrets = st.secrets if hasattr(st, "secrets") else {}
-    token = str(secrets.get("GITHUB_TOKEN") or os.getenv("GITHUB_TOKEN") or "").strip()
-    repo = str(secrets.get("GITHUB_REPO") or os.getenv("GITHUB_REPO") or "").strip()
-    file_path = str(secrets.get("GITHUB_FILE_PATH") or os.getenv("GITHUB_FILE_PATH") or "data/latest_patients_data.xlsx").strip().lstrip("/")
-    branch = str(secrets.get("GITHUB_BRANCH") or os.getenv("GITHUB_BRANCH") or "main").strip()
-    meta_path = str(
-        os.path.splitext(file_path)[0] + "_meta.json"
-    ).lstrip("/")
+    token = _secret_or_env("GITHUB_TOKEN", "")
+    repo = _secret_or_env("GITHUB_REPO", "")
+    file_path = _secret_or_env("GITHUB_FILE_PATH", "data/latest_patients_data.xlsx").lstrip("/")
+    branch = _secret_or_env("GITHUB_BRANCH", "main") or "main"
+    meta_path = str(os.path.splitext(file_path)[0] + "_meta.json").lstrip("/")
     return {
         "enabled": bool(token and repo and file_path),
         "token": token,
         "repo": repo,
         "file_path": file_path,
         "meta_path": meta_path,
-        "branch": branch or "main",
+        "branch": branch,
     }
 
 
@@ -749,24 +758,43 @@ def create_report_email(sender, recipients, cc_list, bcc_list, subject, html_bod
 
 TODAY = date.today().isoformat()
 gh_cfg = get_github_config()
+gh_sync_status = ""
 
-for k, v in {"uploaded_excel_bytes": None, "uploaded_excel_name": None, "uploaded_excel_date": None, "gh_checked": False}.items():
+for k, v in {"uploaded_excel_bytes": None, "uploaded_excel_name": None, "uploaded_excel_date": None}.items():
     if k not in st.session_state:
         st.session_state[k] = v
 
-if gh_cfg["enabled"] and not st.session_state.gh_checked:
+
+def sync_from_github_now():
+    if not gh_cfg["enabled"]:
+        return False, "GitHub config disabled (check GITHUB_TOKEN, GITHUB_REPO, GITHUB_FILE_PATH)."
     try:
         gh_bytes, gh_name, gh_date = load_latest_from_github(gh_cfg)
         if gh_bytes:
             st.session_state.uploaded_excel_bytes = gh_bytes
             st.session_state.uploaded_excel_name = gh_name
             st.session_state.uploaded_excel_date = gh_date or TODAY
+            return True, f"Loaded {gh_name} from GitHub."
+        return False, f"No file found at {gh_cfg['repo']}/{gh_cfg['file_path']} ({gh_cfg['branch']})."
     except Exception as gh_err:
-        st.warning(f"GitHub sync check warning: {gh_err}")
-    st.session_state.gh_checked = True
+        return False, f"GitHub sync error: {gh_err}"
+
 
 if st.session_state.uploaded_excel_bytes is None:
-    up = st.file_uploader("📂 Upload today's patients_data_2026 Excel", type=["xlsx"])
+    ok_sync, gh_sync_status = sync_from_github_now()
+    if ok_sync:
+        st.rerun()
+
+if st.session_state.uploaded_excel_bytes is None:
+    u_col, s_col = st.columns([4, 1])
+    up = u_col.file_uploader("📂 Upload today's patients_data_2026 Excel", type=["xlsx"])
+    if s_col.button("🔄 Sync from GitHub"):
+        ok_btn, msg_btn = sync_from_github_now()
+        if ok_btn:
+            st.rerun()
+        gh_sync_status = msg_btn
+    if gh_sync_status:
+        st.warning(gh_sync_status)
     if up is None:
         st.info(f"Required: {CURRENT_SHEET}, {HISTORY_SHEET}. Optional: Reasons, Escalation Whatsapp, Escalation Mail")
         st.stop()
@@ -780,7 +808,6 @@ if st.session_state.uploaded_excel_bytes is None:
     st.session_state.uploaded_excel_bytes = raw
     st.session_state.uploaded_excel_name = up.name
     st.session_state.uploaded_excel_date = TODAY
-    st.session_state.gh_checked = True
     st.rerun()
 else:
     a, b, c = st.columns([4, 2, 1])
@@ -796,7 +823,6 @@ else:
         st.session_state.uploaded_excel_bytes = None
         st.session_state.uploaded_excel_name = None
         st.session_state.uploaded_excel_date = None
-        st.session_state.gh_checked = True
         st.rerun()
 
 try:
