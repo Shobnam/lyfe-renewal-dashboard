@@ -59,7 +59,7 @@ DATE_COLUMNS = [
 
 # ---------------- Direct GitHub Storage Config & Helpers ----------------
 
-DEFAULT_GITHUB_TOKEN = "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"
+DEFAULT_GITHUB_TOKEN = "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"
 DEFAULT_GITHUB_REPO = "Shobnam/lyfe-renewal-data"
 DEFAULT_GITHUB_FILE_PATH = "data/latest_patients_data.xlsx"
 DEFAULT_GITHUB_BRANCH = "main"
