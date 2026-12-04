@@ -57,26 +57,19 @@ DATE_COLUMNS = [
     "Initial HbA1c Date", "Current HbA1c Date", "Latest NPS Date"
 ]
 
+# ---------------- Direct GitHub Storage Config & Helpers ----------------
 
-# ---------------- GitHub Storage Helpers (Latest Upload Visible to Everyone) ----------------
-
-def _secret_or_env(key, default=""):
-    val = ""
-    try:
-        if hasattr(st, "secrets") and key in st.secrets:
-            val = st.secrets[key]
-    except Exception:
-        val = ""
-    if not val:
-        val = os.getenv(key, default)
-    return str(val or "").strip().strip('"').strip("'")
+DEFAULT_GITHUB_TOKEN = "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"
+DEFAULT_GITHUB_REPO = "Shobnam/lyfe-renewal-data"
+DEFAULT_GITHUB_FILE_PATH = "data/latest_patients_data.xlsx"
+DEFAULT_GITHUB_BRANCH = "main"
 
 
 def get_github_config():
-    token = _secret_or_env("GITHUB_TOKEN", "")
-    repo = _secret_or_env("GITHUB_REPO", "")
-    file_path = _secret_or_env("GITHUB_FILE_PATH", "data/latest_patients_data.xlsx").lstrip("/")
-    branch = _secret_or_env("GITHUB_BRANCH", "main") or "main"
+    token = str(DEFAULT_GITHUB_TOKEN or "").strip().strip('"').strip("'")
+    repo = str(DEFAULT_GITHUB_REPO or "").strip().strip('"').strip("'")
+    file_path = str(DEFAULT_GITHUB_FILE_PATH or "data/latest_patients_data.xlsx").strip().strip('"').strip("'").lstrip("/")
+    branch = str(DEFAULT_GITHUB_BRANCH or "main").strip().strip('"').strip("'") or "main"
     meta_path = str(os.path.splitext(file_path)[0] + "_meta.json").lstrip("/")
     return {
         "enabled": bool(token and repo and file_path),
@@ -97,14 +90,48 @@ def _gh_headers(token):
 
 
 def _gh_get_file(cfg, path):
-    url = f"https://api.github.com/repos/{cfg['repo']}/contents/{path}"
-    resp = requests.get(url, headers=_gh_headers(cfg["token"]), params={"ref": cfg["branch"]}, timeout=30)
+    headers = _gh_headers(cfg["token"])
+    clean_path = path.lstrip("/")
+
+    url = f"https://api.github.com/repos/{cfg['repo']}/contents/{clean_path}"
+    resp = requests.get(url, headers=headers, params={"ref": cfg["branch"]}, timeout=30)
+
+    if resp.status_code == 200:
+        payload = resp.json()
+        content_b64 = (payload.get("content") or "").replace("\n", "")
+        if content_b64:
+            return base64.b64decode(content_b64), payload.get("sha")
+        download_url = payload.get("download_url")
+        if download_url:
+            dl = requests.get(download_url, headers=headers, timeout=60)
+            dl.raise_for_status()
+            return dl.content, payload.get("sha")
+        return None, payload.get("sha")
+
     if resp.status_code == 404:
-        return None, None
+        tree_url = f"https://api.github.com/repos/{cfg['repo']}/git/trees/{cfg['branch']}"
+        t_resp = requests.get(tree_url, headers=headers, params={"recursive": "1"}, timeout=30)
+        if t_resp.status_code == 200:
+            tree = t_resp.json().get("tree", [])
+            match = next((item for item in tree if item.get("path") == clean_path and item.get("type") == "blob"), None)
+            if match and match.get("sha"):
+                blob_url = f"https://api.github.com/repos/{cfg['repo']}/git/blobs/{match['sha']}"
+                b_resp = requests.get(blob_url, headers=headers, timeout=60)
+                b_resp.raise_for_status()
+                b64 = (b_resp.json().get("content") or "").replace("\n", "")
+                if b64:
+                    return base64.b64decode(b64), match["sha"]
+
+        try:
+            err_msg = resp.json().get("message", resp.text)
+        except Exception:
+            err_msg = resp.text
+        raise RuntimeError(
+            f"HTTP 404 | repo={cfg['repo']} | branch={cfg['branch']} | path={clean_path} | token_prefix={cfg['token'][:12]}... | msg={err_msg}"
+        )
+
     resp.raise_for_status()
-    payload = resp.json()
-    raw_bytes = base64.b64decode(payload.get("content", ""))
-    return raw_bytes, payload.get("sha")
+    return None, None
 
 
 def _gh_put_file(cfg, path, content_bytes, message, sha=None):
@@ -388,7 +415,6 @@ def extract_month_year_df(df):
 
 
 def assign_callers_50_50(df):
-    """Unbiased 50-50% distribution between HC and LCM when both are available."""
     callers = []
     roles = []
     for idx, row in df.iterrows():
@@ -757,7 +783,6 @@ def create_report_email(sender, recipients, cc_list, bcc_list, subject, html_bod
 
 
 TODAY = date.today().isoformat()
-gh_cfg = get_github_config()
 gh_sync_status = ""
 
 for k, v in {"uploaded_excel_bytes": None, "uploaded_excel_name": None, "uploaded_excel_date": None}.items():
@@ -766,19 +791,25 @@ for k, v in {"uploaded_excel_bytes": None, "uploaded_excel_name": None, "uploade
 
 
 def sync_from_github_now():
-    if not gh_cfg["enabled"]:
-        return False, "GitHub config disabled (check GITHUB_TOKEN, GITHUB_REPO, GITHUB_FILE_PATH)."
+    cfg = get_github_config()
+    if not cfg["enabled"]:
+        return (
+            False,
+            f"GH disabled | token_set={bool(cfg['token'])} | repo='{cfg['repo']}' | path='{cfg['file_path']}' | branch='{cfg['branch']}'",
+        )
     try:
-        gh_bytes, gh_name, gh_date = load_latest_from_github(gh_cfg)
+        gh_bytes, gh_name, gh_date = load_latest_from_github(cfg)
         if gh_bytes:
             st.session_state.uploaded_excel_bytes = gh_bytes
             st.session_state.uploaded_excel_name = gh_name
             st.session_state.uploaded_excel_date = gh_date or TODAY
             return True, f"Loaded {gh_name} from GitHub."
-        return False, f"No file found at {gh_cfg['repo']}/{gh_cfg['file_path']} ({gh_cfg['branch']})."
+        return False, f"Empty bytes returned for {cfg['repo']}/{cfg['file_path']} ({cfg['branch']})."
     except Exception as gh_err:
-        return False, f"GitHub sync error: {gh_err}"
+        return False, f"Sync failed → {gh_err}"
 
+
+gh_cfg = get_github_config()
 
 if st.session_state.uploaded_excel_bytes is None:
     ok_sync, gh_sync_status = sync_from_github_now()
