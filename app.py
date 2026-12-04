@@ -1,1256 +1,981 @@
-import hashlib
 import io
-import json
 import os
+import re
+import json
+import hashlib
 import smtplib
-from datetime import date, datetime
-from email.mime.application import MIMEApplication
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
-from email.utils import formataddr, parseaddr
+from datetime import datetime
 from zoneinfo import ZoneInfo
+from email.mime.text import MIMEText
+from email.mime.base import MIMEBase
+from email.mime.multipart import MIMEMultipart
+from email import encoders
 
 import numpy as np
 import pandas as pd
 import streamlit as st
+from sklearn.linear_model import LogisticRegression
 
-st.set_page_config(page_title="Lyfe Renewal Intelligence", page_icon="🩺", layout="wide")
-st.title("🩺 Lyfe Renewal Intelligence")
-st.caption("Daily Excel upload (1-day same-day cache) → Fixed manual score + Logistic Regression → Final renewal call list")
+# -----------------------------------------------------------------------------
+# Page Configuration & Styling
+# -----------------------------------------------------------------------------
+st.set_page_config(
+    page_title="Lyfe Renewal Intelligence",
+    page_icon="🩺",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
 
-CURRENT_SHEET = "Current_Renewal_Patients"
-HISTORY_SHEET = "Historical_Renewed_2026"
-OUTCOME_COLUMN = "Renewal Outcome"
-FACTORS = ["LCM", "HC", "CT", "Psychotherapist", "Device/Vitals", "Clinical", "NPS"]
-MODEL_FEATURES = [
-    "LCM Score", "HC Score", "CT Score", "Psychotherapist Score",
-    "Device/Vitals Score", "Clinical Score", "NPS Score",
-    "Days Since Last Completed Call", "Total Relevant Vitals - Last 30 Days",
-    "LCM Calls Completed", "HC Calls Completed", "CT Calls Completed",
-    "Psychotherapist Sessions Completed"
-]
-MANUAL_WEIGHTS = {"LCM": 10, "HC": 10, "CT": 20, "Psychotherapist": 15, "Device/Vitals": 15, "Clinical": 20, "NPS": 10}
-PENALTIES = {
-    "Device Available But No Recent Vitals": 15,
-    "Call Gap 31-60 Days": 2,
-    "Call Gap 61-90 Days": 5,
-    "Call Gap More Than 90 Days": 8,
-    "No Completed Call": 10,
-}
-HIGH_THRESHOLD, MODERATE_THRESHOLD = 75, 60
-LEARNING_RATE, TRAINING_ITERATIONS, REGULARIZATION = 0.025, 2200, 0.01
-MANUAL_FINAL_WEIGHT, LOGISTIC_FINAL_WEIGHT = 0.50, 0.50
-HIGH_VITALS_MIN = 10
-SMTP_SERVER, SMTP_PORT = "smtp.sendgrid.net", 587
-DEFAULT_REPORT_SENDER = "shobnambegum@lupindigitalhealth.com"
-DEFAULT_REPORT_RECIPIENTS = "operationsteam@lupindigitalhealth.com"
-DEFAULT_REPORT_BCC = "shobnambegum@lupindigitalhealth.com"
-DEFAULT_REASON_FORM_URL = "https://forms.cloud.microsoft/Pages/ResponsePage.aspx?id=RHkqmy7ptk2euJiamGJvnSQaDfF4EXtJikgdnif6C3FUQkQyUlNIMU5RWjVJOFRNSUw2QzlBMTBSSC4u"
-DATE_COLUMNS = [
-    "Subscription Start Date", "Subscription End Date", "Actual Renewal Date",
-    "Renewal Invoice Date", "Next Plan Start Date", "Next Plan End Date",
-    "Renewal Call 1 Date", "Renewal Call 2 Date", "Renewal Call 3 Date",
-    "Last Renewal Call Date", "Last Completed Renewal Call Date",
-    "Last Completed Call Date", "Initial Active Weight Date", "Latest Active Weight Date",
-    "Initial SBP Date", "Current SBP Date", "Initial LDL Date", "Current LDL Date",
-    "Initial HbA1c Date", "Current HbA1c Date", "Latest NPS Date"
-]
+st.markdown(
+    """
+<style>
+    .block-container {
+        padding-top: 1.5rem;
+        padding-bottom: 2.5rem;
+        max-width: 1320px;
+    }
+    .app-title {
+        font-size: 2.1rem;
+        font-weight: 800;
+        color: #111827;
+        letter-spacing: -0.02em;
+        margin-bottom: 0.2rem;
+    }
+    .app-subtitle {
+        font-size: 0.96rem;
+        color: #4b5563;
+        margin-bottom: 1.2rem;
+    }
+    .section-title {
+        font-size: 1.15rem;
+        font-weight: 700;
+        color: #111827;
+        margin-top: 0.6rem;
+        margin-bottom: 0.55rem;
+    }
+    .kpi-card {
+        background: #ffffff;
+        border: 1px solid #e5e7eb;
+        border-radius: 12px;
+        padding: 15px 16px;
+        box-shadow: 0 1px 2px rgba(0,0,0,0.03);
+        height: 100%;
+    }
+    .kpi-label {
+        font-size: 0.78rem;
+        font-weight: 600;
+        color: #6b7280;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        margin-bottom: 6px;
+    }
+    .kpi-value {
+        font-size: 1.65rem;
+        font-weight: 800;
+        color: #111827;
+        line-height: 1.15;
+    }
+    .kpi-sub {
+        font-size: 0.8rem;
+        color: #4b5563;
+        margin-top: 5px;
+    }
+    .info-banner {
+        background: #f8fafc;
+        border: 1px solid #e2e8f0;
+        border-left: 4px solid #0f766e;
+        border-radius: 8px;
+        padding: 10px 14px;
+        font-size: 0.88rem;
+        color: #334155;
+        margin-bottom: 12px;
+    }
+</style>
+""",
+    unsafe_allow_html=True,
+)
 
-# ---------------- 1-Day Storage Helpers (Same Calendar Day Only) ----------------
-
+# -----------------------------------------------------------------------------
+# 1-Day Daily Storage Helpers (Same Calendar Day Only)
+# -----------------------------------------------------------------------------
 DAILY_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".daily_cache")
 DAILY_XLSX_PATH = os.path.join(DAILY_CACHE_DIR, "latest_patients_data.xlsx")
 DAILY_META_PATH = os.path.join(DAILY_CACHE_DIR, "latest_patients_data_meta.json")
 
+DEFAULT_REASON_FORM_URL = (
+    "https://lupindigitalhealth-my.sharepoint.com/:x:/r/personal/"
+    "shobnambegum_lupindigitalhealth_com/_layouts/15/doc2.aspx"
+    "?sourcedoc=%7B997FF36B-3963-42FF-BA20-4F9A9BA2288B%7D"
+    "&file=Non-renewal%20reason%20form.xlsx&action=default&mobileredirect=true"
+)
 
-def today_iso_date():
+
+def _today_day_key():
     try:
         return datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d")
     except Exception:
-        return date.today().isoformat()
+        return datetime.now().strftime("%Y-%m-%d")
 
 
-def _cleanup_expired_day(active_day):
-    ss_date = st.session_state.get("uploaded_excel_date")
-    if ss_date and str(ss_date) != active_day:
-        st.session_state.uploaded_excel_bytes = None
-        st.session_state.uploaded_excel_name = None
-        st.session_state.uploaded_excel_date = None
+def _cleanup_if_new_day(today_key):
+    ss_meta = st.session_state.get("daily_upload_meta")
+    if isinstance(ss_meta, dict) and ss_meta.get("day_key") != today_key:
+        st.session_state.pop("daily_upload_bytes", None)
+        st.session_state.pop("daily_upload_meta", None)
 
     if os.path.exists(DAILY_META_PATH):
         try:
             with open(DAILY_META_PATH, "r", encoding="utf-8") as f:
                 disk_meta = json.load(f)
-            if str(disk_meta.get("upload_date") or "") != active_day:
-                for p in (DAILY_XLSX_PATH, DAILY_META_PATH):
-                    if os.path.exists(p):
-                        os.remove(p)
+            if disk_meta.get("day_key") != today_key:
+                for path in (DAILY_XLSX_PATH, DAILY_META_PATH):
+                    if os.path.exists(path):
+                        os.remove(path)
         except Exception:
             pass
 
 
-def save_daily_excel(file_bytes, original_name, active_day):
-    _cleanup_expired_day(active_day)
+def save_daily_excel(file_bytes, filename):
+    today_key = _today_day_key()
+    _cleanup_if_new_day(today_key)
     os.makedirs(DAILY_CACHE_DIR, exist_ok=True)
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
     meta = {
-        "original_name": original_name,
-        "upload_date": active_day,
-        "uploaded_at": ts,
+        "day_key": today_key,
+        "filename": filename,
+        "uploaded_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "size_bytes": len(file_bytes),
         "sha256": hashlib.sha256(file_bytes).hexdigest(),
     }
+
+    st.session_state["daily_upload_bytes"] = file_bytes
+    st.session_state["daily_upload_meta"] = meta
+
     with open(DAILY_XLSX_PATH, "wb") as f:
         f.write(file_bytes)
     with open(DAILY_META_PATH, "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
+
     return meta
 
 
-def load_daily_excel(active_day):
-    _cleanup_expired_day(active_day)
+def load_daily_excel():
+    today_key = _today_day_key()
+    _cleanup_if_new_day(today_key)
 
-    ss_bytes = st.session_state.get("uploaded_excel_bytes")
-    ss_name = st.session_state.get("uploaded_excel_name")
-    ss_date = st.session_state.get("uploaded_excel_date")
-    if ss_bytes and str(ss_date) == active_day:
-        return ss_bytes, ss_name or "uploaded_patients_data.xlsx", active_day
+    ss_bytes = st.session_state.get("daily_upload_bytes")
+    ss_meta = st.session_state.get("daily_upload_meta")
+    if ss_bytes and isinstance(ss_meta, dict) and ss_meta.get("day_key") == today_key:
+        return ss_bytes, ss_meta
 
     if os.path.exists(DAILY_XLSX_PATH) and os.path.exists(DAILY_META_PATH):
         try:
             with open(DAILY_META_PATH, "r", encoding="utf-8") as f:
                 disk_meta = json.load(f)
-            if str(disk_meta.get("upload_date") or "") == active_day:
+            if disk_meta.get("day_key") == today_key:
                 with open(DAILY_XLSX_PATH, "rb") as f:
                     disk_bytes = f.read()
-                file_name = disk_meta.get("original_name") or "uploaded_patients_data.xlsx"
-                return disk_bytes, file_name, active_day
+                st.session_state["daily_upload_bytes"] = disk_bytes
+                st.session_state["daily_upload_meta"] = disk_meta
+                return disk_bytes, disk_meta
         except Exception:
             pass
 
-    return None, None, None
+    return None, None
 
 
-def delete_daily_excel():
-    st.session_state.uploaded_excel_bytes = None
-    st.session_state.uploaded_excel_name = None
-    st.session_state.uploaded_excel_date = None
-    for p in (DAILY_XLSX_PATH, DAILY_META_PATH):
-        if os.path.exists(p):
+def clear_daily_excel():
+    st.session_state.pop("daily_upload_bytes", None)
+    st.session_state.pop("daily_upload_meta", None)
+    for path in (DAILY_XLSX_PATH, DAILY_META_PATH):
+        if os.path.exists(path):
             try:
-                os.remove(p)
+                os.remove(path)
             except Exception:
                 pass
 
 
-# ---------------- Data Cleaning & Scoring ----------------
-
-def clean_df(df):
-    df = df.copy()
-    df.columns = df.columns.astype(str).str.strip()
-    df = df.loc[:, ~df.columns.duplicated()].copy()
-    if "Patient Name" not in df.columns and "Patient Name2" in df.columns:
-        df = df.rename(columns={"Patient Name2": "Patient Name"})
-    return df
-
-
-def normalize_identifier(s):
-    return s.fillna("").astype(str).str.strip().str.upper().str.replace(r"\.0$", "", regex=True)
+def get_secret_value(key, default=""):
+    try:
+        if hasattr(st, "secrets") and key in st.secrets:
+            val = st.secrets[key]
+            if val is not None and str(val).strip():
+                return str(val).strip().strip('"').strip("'")
+    except Exception:
+        pass
+    env_val = os.getenv(key, default)
+    return str(env_val or "").strip().strip('"').strip("'")
 
 
-def numeric_series(df, col, default=np.nan):
-    return pd.to_numeric(df[col], errors="coerce") if col in df.columns else pd.Series(default, index=df.index, dtype=float)
+# -----------------------------------------------------------------------------
+# Data & Scoring Helpers
+# -----------------------------------------------------------------------------
+def _norm_col(name):
+    return re.sub(r"[^a-z0-9]+", "_", str(name).strip().lower()).strip("_")
 
 
-def first_numeric(df, names, default=np.nan):
-    out = pd.Series(np.nan, index=df.index, dtype=float)
-    for name in names:
-        if name in df.columns:
-            out = out.fillna(pd.to_numeric(df[name], errors="coerce"))
-    return out.fillna(default) if not pd.isna(default) else out
-
-
-def yes_series(df, col):
-    return df[col].astype(str).str.strip().str.upper().isin(["YES", "Y", "TRUE", "1"]) if col in df.columns else pd.Series(False, index=df.index)
-
-
-def service_component(df, scheduled, completed, pct, target):
-    sch, comp = numeric_series(df, scheduled, 0).fillna(0), numeric_series(df, completed, 0).fillna(0)
-    calculated = pd.Series(np.where(sch > 0, comp / sch * 100, np.nan), index=df.index)
-    completion = numeric_series(df, pct).fillna(calculated).clip(0, 100)
-    effort = (comp / float(target)).clip(0, 1) * 100
-    return (completion * 0.70 + effort * 0.30).where(sch > 0)
-
-
-def trend_score(s):
-    text = s.astype(str).str.strip().str.upper()
-    score = pd.Series(np.nan, index=s.index, dtype=float)
-    score[text.str.contains("REDUCED|IMPROVED", regex=True, na=False)] = 100
-    score[text.str.contains("NO CHANGE|SAME|STABLE", regex=True, na=False)] = 50
-    score[text.str.contains("INCREASED|DETERIORATED", regex=True, na=False)] = 0
-    score[text.str.contains("NO INITIAL|NO CURRENT|NO ACTIVE|ONLY ONE", regex=True, na=False) | text.eq("")] = np.nan
-    return score
-
-
-def build_components(df, historical=False):
-    c = pd.DataFrame(index=df.index)
-    c["LCM"] = service_component(df, "LCM Calls Scheduled", "LCM Calls Completed", "LCM Completion %", 6)
-    c["HC"] = service_component(df, "HC Calls Scheduled", "HC Calls Completed", "HC Completion %", 6)
-    c["CT"] = service_component(df, "CT Calls Scheduled", "CT Calls Completed", "CT Completion %", 6)
-    c["Psychotherapist"] = service_component(df, "Psychotherapist Sessions Scheduled", "Psychotherapist Sessions Completed", "Psychotherapist Completion %", 4)
-    available = first_numeric(df, ["Vital Devices Available", "Active Device Count"])
-    inferred = (
-        yes_series(df, "BP Monitor Available").astype(int)
-        + yes_series(df, "Weight Scale Available").astype(int)
-        + yes_series(df, "Glucometer Available").astype(int)
-        + yes_series(df, "Oximeter Available").astype(int)
-    )
-    available = available.fillna(inferred.astype(float))
-    recent = first_numeric(df, ["Total Relevant Vitals - Last 30 Days", "Vital Readings - Last 30 Days of Plan"], 0).fillna(0)
-    coverage = first_numeric(df, ["Device Vital Coverage %"])
-    used = first_numeric(df, ["Devices With Recent Vitals"])
-    coverage = coverage.fillna(pd.Series(np.where(available > 0, used / available * 100, np.nan), index=df.index))
-    activity = (recent / (available.clip(lower=1) * 4)).clip(0, 1) * 100
-    c["Device/Vitals"] = (coverage.clip(0, 100).fillna(activity) * 0.8 + activity * 0.2).where(available > 0)
-    trends = [trend_score(df[x]).rename(x) for x in ["Weight Trend", "SBP Trend", "LDL Trend", "HbA1c Trend"] if x in df.columns]
-    c["Clinical"] = pd.concat(trends, axis=1).mean(axis=1, skipna=True) if trends else np.nan
-    c["NPS"] = numeric_series(df, "Latest NPS Score").clip(0, 10) * 10
-    return c, available, recent
-
-
-def compute_manual_score(df, comp, avail, rec):
-    base_s = weighted_score(comp, MANUAL_WEIGHTS)
-    gap_s = first_numeric(df, ["Days Since Last Completed Call", "Days Since Last Completed Call at Plan End"])
-    if gap_s.isna().all() and "Last Completed Call Date" in df.columns:
-        gap_s = (pd.Timestamp.today().normalize() - pd.to_datetime(df["Last Completed Call Date"], errors="coerce").dt.normalize()).dt.days
-    gap_s = gap_s.clip(lower=0)
-    cp_s = pd.Series(0.0, index=df.index)
-    cp_s[gap_s.between(31, 60)] = 2
-    cp_s[gap_s.between(61, 90)] = 5
-    cp_s[gap_s > 90] = 8
-    cp_s[gap_s.isna()] = 10
-    dp_s = ((avail > 0) & (rec <= 0)).astype(float) * 15
-    man_s = (base_s - cp_s - dp_s).clip(0, 100)
-    return base_s, cp_s, dp_s, man_s
-
-
-def weighted_score(components, weights):
-    total = pd.Series(0.0, index=components.index)
-    for factor, weight in weights.items():
-        total += components[factor].fillna(0).clip(0, 100) / 100 * weight
-    return total / sum(weights.values()) * 100
-
-
-def model_features(df, c):
-    cols = [c[x].fillna(0).clip(0, 100) for x in FACTORS] + [
-        first_numeric(df, ["Days Since Last Completed Call", "Days Since Last Completed Call at Plan End"], 180).clip(0, 365),
-        first_numeric(df, ["Total Relevant Vitals - Last 30 Days", "Vital Readings - Last 30 Days of Plan"], 0).clip(0, 500),
-        numeric_series(df, "LCM Calls Completed", 0).fillna(0).clip(0, 50),
-        numeric_series(df, "HC Calls Completed", 0).fillna(0).clip(0, 50),
-        numeric_series(df, "CT Calls Completed", 0).fillna(0).clip(0, 50),
-        numeric_series(df, "Psychotherapist Sessions Completed", 0).fillna(0).clip(0, 50),
-    ]
-    return np.column_stack([x.to_numpy(float) for x in cols])
-
-
-def renewal_outcome(df):
-    out = pd.Series(np.nan, index=df.index, dtype=float)
-    if OUTCOME_COLUMN in df.columns:
-        v = pd.to_numeric(df[OUTCOME_COLUMN], errors="coerce")
-        out[v.isin([0, 1])] = v[v.isin([0, 1])]
-    col = "Renewal Status" if "Renewal Status" in df.columns else "Renewal Outcome Label"
-    if col in df.columns:
-        s = df[col].astype(str).str.strip().str.upper()
-        out[s.eq("RENEWED")] = 1
-        out[s.isin(["NOT RENEWED", "EXPIRED", "LOST", "DROPPED"])] = 0
-    return out
-
-
-def sigmoid(z):
-    return 1 / (1 + np.exp(-np.clip(z, -35, 35)))
-
-
-def train_logistic(df, c):
-    y0 = renewal_outcome(df)
-    mask = y0.isin([0, 1])
-    X = model_features(df.loc[mask].reset_index(drop=True), c.loc[mask].reset_index(drop=True))
-    y = y0.loc[mask].to_numpy(float)
-    r, n = int((y == 1).sum()), int((y == 0).sum())
-    if not r or not n:
-        raise ValueError(f"Both outcome classes required. Renewed={r}, Not Renewed={n}")
-    mean, sd = X.mean(0), X.std(0)
-    sd[sd < 1e-6] = 1
-    xs = (X - mean) / sd
-    beta = np.zeros(xs.shape[1] + 1)
-    sw = np.where(y == 1, len(y) / (2 * r), len(y) / (2 * n))
-    for _ in range(TRAINING_ITERATIONS):
-        e = (sigmoid(beta[0] + xs @ beta[1:]) - y) * sw
-        beta[0] -= LEARNING_RATE * e.mean()
-        beta[1:] -= LEARNING_RATE * ((xs.T @ e) / len(y) + REGULARIZATION * beta[1:])
-    probs = sigmoid(beta[0] + xs @ beta[1:])
-    preds = (probs >= 0.5).astype(float)
-    accuracy = float((preds == y).mean() * 100)
-    pos_scores = probs[y == 1]
-    neg_scores = probs[y == 0]
-    auc = float((pos_scores[:, None] > neg_scores[None, :]).mean() + 0.5 * (pos_scores[:, None] == neg_scores[None, :]).mean())
-    tp = int(((preds == 1) & (y == 1)).sum())
-    fp = int(((preds == 1) & (y == 0)).sum())
-    fn = int(((preds == 0) & (y == 1)).sum())
-    recall = float(tp / (tp + fn) * 100) if (tp + fn) > 0 else 0.0
-    precision = float(tp / (tp + fp) * 100) if (tp + fp) > 0 else 0.0
-    return {
-        "coefficients": beta, "means": mean, "sds": sd,
-        "training_rows": len(y), "renewed_rows": r, "not_renewed_rows": n,
-        "accuracy": accuracy, "auc": auc, "recall": recall, "precision": precision,
-    }
-
-
-def predict(df, c, m):
-    x = model_features(df, c)
-    return pd.Series(sigmoid(m["coefficients"][0] + ((x - m["means"]) / m["sds"]) @ m["coefficients"][1:]) * 100, index=df.index)
-
-
-def possibility(s):
-    return pd.Series(np.select([s >= HIGH_THRESHOLD, s > MODERATE_THRESHOLD], ["HIGH", "MODERATE"], default="LOW"), index=s.index)
-
-
-def logistic_label(s):
-    return pd.Series(
-        np.select(
-            [s >= HIGH_THRESHOLD, s > MODERATE_THRESHOLD, s >= 30],
-            ["HIGH RENEWAL CHANCE", "MODERATE RENEWAL CHANCE", "LOW RENEWAL CHANCE"],
-            default="VERY LOW RENEWAL CHANCE",
-        ),
-        index=s.index,
-    )
-
-
-def num(row, col, default=np.nan):
-    v = pd.to_numeric(pd.Series([row.get(col)]), errors="coerce").iloc[0]
-    return default if pd.isna(v) else v
-
-
-def extract_month_year_df(df):
-    month_series = pd.Series("", index=df.index, dtype=str)
-    source_series = pd.Series("", index=df.index, dtype=str)
-    candidate_cols = [
-        "Actual Renewal Date", "Renewal Invoice Date", "Subscription End Date",
-        "Next Plan Start Date", "Renewal Call 3 Date", "Renewal Call 2 Date",
-        "Renewal Call 1 Date", "Last Renewal Call Date", "Last Completed Call Date",
-        "Subscription Start Date"
-    ]
-    for col in candidate_cols:
-        if col in df.columns:
-            dt = pd.to_datetime(df[col], errors="coerce")
-            formatted = dt.dt.strftime("%b %Y").fillna("")
-            missing = month_series.eq("") & formatted.ne("")
-            month_series.loc[missing] = formatted.loc[missing]
-            source_series.loc[missing] = col
-    return month_series, source_series
-
-
-def assign_callers_50_50(df):
-    callers = []
-    roles = []
-    for idx, row in df.iterrows():
-        hc = str(row.get("HC Name", "") or "").strip()
-        lcm = str(row.get("LCM Name", "") or "").strip()
-        if hc and lcm:
-            seed_str = f"{row.get('Identifier', '')}|{row.get('Patient Name', '')}|{idx}"
-            digest = hashlib.md5(seed_str.encode("utf-8")).digest()
-            if digest[0] % 2 == 0:
-                callers.append(lcm)
-                roles.append("LCM")
-            else:
-                callers.append(hc)
-                roles.append("HC")
-        elif hc:
-            callers.append(hc)
-            roles.append("HC")
-        elif lcm:
-            callers.append(lcm)
-            roles.append("LCM")
-        else:
-            callers.append("Unassigned")
-            roles.append("UNASSIGNED")
-    return pd.Series(callers, index=df.index), pd.Series(roles, index=df.index)
-
-
-def positive_highlights(row):
-    parts = []
-    for label, completed_col, scheduled_col, minimum in [
-        ("LCM", "LCM Calls Completed", "LCM Calls Scheduled", 2),
-        ("HC", "HC Calls Completed", "HC Calls Scheduled", 2),
-        ("CT", "CT Calls Completed", "CT Calls Scheduled", 3),
-    ]:
-        completed, scheduled = num(row, completed_col), num(row, scheduled_col)
-        if pd.notna(completed) and pd.notna(scheduled) and scheduled > 0 and completed >= minimum:
-            parts.append(f"{label}: {int(completed)}/{int(scheduled)} completed")
-    for col, label, unit in [
-        ("Weight Reduction (kg)", "Weight reduced", "kg"),
-        ("SBP Reduction from Initial", "SBP reduced", "mmHg"),
-        ("LDL Reduction from Initial", "LDL reduced", ""),
-        ("HbA1c Reduction from Initial", "HbA1c reduced", ""),
-    ]:
-        value = num(row, col)
-        if pd.notna(value) and value > 0:
-            parts.append(f"{label} by {float(value):.1f}{(' ' + unit) if unit else ''}")
-    nps = num(row, "Latest NPS Score")
-    if pd.notna(nps) and nps >= 9:
-        parts.append(f"Promoter NPS {int(round(nps))}")
-    return "; ".join(parts) if parts else "No strong positive signal available"
-
-
-def risk_factors(row):
-    parts = []
-    gap = num(row, "Days Since Last Completed Call")
-    if pd.isna(gap):
-        parts.append("No completed-call date available")
-    elif gap > 90:
-        parts.append(f"Last completed call {int(round(gap))} days ago")
-    elif gap > 60:
-        parts.append(f"Call gap {int(round(gap))} days")
-    devices = num(row, "Vital Devices Available", num(row, "Active Device Count", 0))
-    vitals = num(row, "Total Relevant Vitals - Last 30 Days", 0)
-    if devices > 0 and vitals == 0:
-        parts.append("Device available but no recent vitals")
-    pending_calls = num(row, "System Renewal Calls Remaining", 0)
-    if pending_calls > 0:
-        parts.append(f"{int(round(pending_calls))} renewal call(s) pending")
-    return "; ".join(parts) if parts else "No major risk flag"
-
-
-def _fmt_date(val):
-    dt = pd.to_datetime(val, errors="coerce")
-    return dt.strftime("%d-%b-%Y") if pd.notna(dt) else ""
-
-
-def _fmt_num(val):
-    f = float(val)
-    return f"{f:.1f}".rstrip("0").rstrip(".")
-
-
-def _vital_increase_note(row, label, unit, red_col, init_col, curr_col, trend_col):
-    red_val = num(row, red_col)
-    init_val = num(row, init_col)
-    curr_val = num(row, curr_col)
-    trend_txt = str(row.get(trend_col, "") or "").strip().upper()
-
-    inc_amount = None
-    if pd.notna(red_val) and red_val < 0:
-        inc_amount = abs(float(red_val))
-    elif pd.notna(init_val) and pd.notna(curr_val) and curr_val > init_val:
-        inc_amount = float(curr_val - init_val)
-
-    range_str = ""
-    if pd.notna(init_val) and pd.notna(curr_val):
-        range_str = f" ({_fmt_num(init_val)} → {_fmt_num(curr_val)}{(' ' + unit) if unit else ''})"
-
-    if inc_amount is not None:
-        unit_str = f" {unit}" if unit else ""
-        return f"{label} increased by +{_fmt_num(inc_amount)}{unit_str}{range_str}"
-
-    if any(k in trend_txt for k in ["INCREASED", "GAINED", "DETERIORATED"]):
-        return f"{label} increased{range_str}"
-
+def find_col(df, candidates):
+    if df is None or df.empty:
+        return None
+    norm_map = {_norm_col(c): c for c in df.columns}
+    for cand in candidates:
+        nc = _norm_col(cand)
+        if nc in norm_map:
+            return norm_map[nc]
+    for cand in candidates:
+        nc = _norm_col(cand)
+        for k, orig in norm_map.items():
+            if nc and (nc in k or k in nc):
+                return orig
     return None
 
 
-def not_suggested_simple(row):
-    notes = []
-
-    for label, unit, red_col, init_col, curr_col, trend_col in [
-        ("Weight", "kg", "Weight Reduction (kg)", "Initial Active Weight (kg)", "Latest Active Weight (kg)", "Weight Trend"),
-        ("SBP", "mmHg", "SBP Reduction from Initial", "Initial SBP", "Current SBP", "SBP Trend"),
-        ("HbA1c", "", "HbA1c Reduction from Initial", "Initial HbA1c", "Current HbA1c", "HbA1c Trend"),
-        ("LDL", "", "LDL Reduction from Initial", "Initial LDL", "Current LDL", "LDL Trend"),
-    ]:
-        v_note = _vital_increase_note(row, label, unit, red_col, init_col, curr_col, trend_col)
-        if v_note:
-            notes.append(v_note)
-
-    gap_days = num(row, "Days Since Last Completed Call")
-    last_call_str = _fmt_date(row.get("Last Completed Call Date"))
-    if pd.isna(gap_days):
-        notes.append(f"Last call date missing ({last_call_str})" if last_call_str else "Last call date missing")
-    elif gap_days > 30:
-        if last_call_str:
-            notes.append(f"Last call {last_call_str} ({int(round(gap_days))}d ago)")
-        else:
-            notes.append(f"Last call {int(round(gap_days))}d ago")
-
-    ct_sch = num(row, "CT Calls Scheduled", 0)
-    ct_comp = num(row, "CT Calls Completed", 0)
-    if ct_sch <= 0 and ct_comp <= 0:
-        notes.append("CT: 0 scheduled, 0 completed")
-    elif ct_sch > 0 and ct_comp == 0:
-        notes.append(f"CT: {int(round(ct_sch))} scheduled, 0 completed")
-
-    psy_sch = num(row, "Psychotherapist Sessions Scheduled", 0)
-    psy_comp = num(row, "Psychotherapist Sessions Completed", 0)
-    if psy_sch <= 0 and psy_comp <= 0:
-        notes.append("Psychotherapy: 0 scheduled, 0 completed")
-    elif psy_sch > 0 and psy_comp == 0:
-        notes.append(f"Psychotherapy: {int(round(psy_sch))} scheduled, 0 completed")
-
-    devices = num(row, "Vital Devices Available", num(row, "Active Device Count", 0))
-    vitals = num(row, "Total Relevant Vitals - Last 30 Days", 0)
-    if devices > 0 and vitals == 0:
-        notes.append("No vitals in last 30 days")
-
-    if str(row.get("Escalation Status", "") or "").strip() == "Escalation":
-        notes.append("Active escalation")
-
-    return notes
+def is_blank(val):
+    if val is None:
+        return True
+    if isinstance(val, float) and np.isnan(val):
+        return True
+    s = str(val).strip().lower()
+    return s in ("", "nan", "none", "null", "nat", "-", "na", "n/a")
 
 
-def suggested_pitch(row):
-    name = str(row.get("Patient Name", "patient") or "patient").strip()
-    plan = str(row.get("Current Plan Name", "current plan") or "current plan").strip()
-    logistic = num(row, "Logistic Model Score", 0)
-    guidance = (
-        "Ask for renewal confirmation and next-plan preference."
-        if logistic >= HIGH_THRESHOLD
-        else "Reinforce achieved benefits and resolve objections."
-        if logistic > MODERATE_THRESHOLD
-        else "First understand barriers, affordability and service concerns."
-    )
-    return (
-        f"Discuss renewal with {name}. Highlight {row.get('Positive Highlights', '')}. "
-        f"Position renewal as continuity of {plan}, care-team support, monitoring and further improvement. {guidance}"
-    )
+def parse_num(val, default=np.nan):
+    if is_blank(val):
+        return default
+    if isinstance(val, (int, float, np.number)):
+        return float(val)
+    s = str(val).strip().replace(",", "")
+    m = re.search(r"-?\d+(?:\.\d+)?", s)
+    if not m:
+        return default
+    try:
+        return float(m.group(0))
+    except Exception:
+        return default
 
 
-def prepare_reason_data(df):
-    if df.empty:
-        return pd.DataFrame(columns=["_Patient_Key", "Reason", "Reason Comment", "Reason Completion Time"])
-    df = clean_df(df)
-    lm = {c.lower().strip(): c for c in df.columns}
-    pick = lambda a: next((lm[x] for x in a if x in lm), None)
-    p = pick(["patient id", "patientid", "identifier", "patient identifier"])
-    r = pick(["primary reason", "primary reason for non-renewal", "reason", "renewal reason"])
-    if not p or not r:
-        return pd.DataFrame(columns=["_Patient_Key", "Reason", "Reason Comment", "Reason Completion Time"])
-    cm = pick(["comment", "comments", "remark", "remarks"])
-    tm = pick(["completion time", "completed time", "response time", "submitted at"])
-    out = pd.DataFrame({
-        "_Patient_Key": normalize_identifier(df[p]),
-        "Reason": df[r].fillna("").astype(str).str.strip(),
-        "Reason Comment": df[cm].fillna("").astype(str).str.strip() if cm else "",
-        "Reason Completion Time": pd.to_datetime(df[tm], errors="coerce") if tm else pd.NaT,
-    })
-    return out[out["_Patient_Key"].ne("")].sort_values("Reason Completion Time", na_position="first").drop_duplicates("_Patient_Key", keep="last")
+def parse_dt(val):
+    if is_blank(val):
+        return pd.NaT
+    if isinstance(val, (pd.Timestamp, datetime)):
+        return pd.to_datetime(val, errors="coerce")
+    try:
+        return pd.to_datetime(val, errors="coerce", dayfirst=False)
+    except Exception:
+        return pd.NaT
 
 
-def _clean_esc_val(series):
-    s = series.fillna("").astype(str).str.strip()
-    s = s.replace({"0": "", "0.0": "", "nan": "", "NaN": "", "None": "", "NONE": "", "null": "", "NULL": ""})
-    return s.str.strip()
+def compute_fixed_manual_score(row):
+    """
+    Fixed manual rule-based risk score (0 to 100, higher = higher renewal risk / priority).
+    """
+    score = 0.0
 
-
-def prepare_escalation(df, source):
-    cols = ["_Patient_Key", "Escalation Source", "Escalation Date", "Owner", "Team", "Bucket", "Sub-Bucket", "Issue Type", "Type Of Issue", "Findings", "Voice Details", "Action Status", "Ops Analysis", "Escalation Raised By", "Status", "LCM", "HC"]
-    if df.empty:
-        return pd.DataFrame(columns=cols)
-    df = clean_df(df)
-    lm = {c.lower().strip(): c for c in df.columns}
-    pick = lambda *a: next((lm[x.lower()] for x in a if x.lower() in lm), None)
-    p = pick("Patient Id", "Patient ID", "Identifier", "Patient Identifier")
-    if not p:
-        return pd.DataFrame(columns=cols)
-    out = pd.DataFrame(index=df.index)
-    out["_Patient_Key"] = normalize_identifier(df[p])
-    out["Escalation Source"] = source
-    d = pick("Esc_Date", "Esc Date", "Escalation Date", "Date")
-    if d:
-        raw_d = df[d]
-        parsed_d = pd.to_datetime(raw_d, errors="coerce")
-        num_mask = pd.to_numeric(raw_d, errors="coerce").notna() & raw_d.astype(str).str.strip().str.match(r"^\d+(?:\.0)?$")
-        if num_mask.any():
-            excel_d = pd.to_datetime(pd.to_numeric(raw_d[num_mask], errors="coerce"), unit="D", origin="1899-12-30", errors="coerce")
-            parsed_d.loc[num_mask] = excel_d
-        out["Escalation Date"] = parsed_d
-    else:
-        out["Escalation Date"] = pd.NaT
-
-    col_g = df.columns[6] if len(df.columns) > 6 else None
-    col_i = df.columns[8] if len(df.columns) > 8 else None
-
-    mapping = {
-        "Owner": ["Owner"], "Team": ["Team"], "Bucket": ["Bucket"],
-        "Sub-Bucket": ["Sub-Bucket", "Sub Bucket"], "Issue Type": ["Issue Type"],
-        "Type Of Issue": ["Type Of Issue"], "Findings": ["Findings", "Finding"],
-        "Voice Details": ["Voice Details", "Voice Issue", "Voice", "Call Issue", "Call Details"],
-        "Action Status": ["Action Status", "Action_Status", "Action"],
-        "Ops Analysis": ["Ops Analysis", "Ops Analy", "Ops Analy:"],
-        "Escalation Raised By": ["Escalation raised by", "Escalation Raised By"],
-        "Status": ["Status"], "LCM": ["LCM"], "HC": ["HC"],
-    }
-    for k, a in mapping.items():
-        x = pick(*a)
-        if k == "Findings" and not x and col_g is not None:
-            x = col_g
-        if k == "Voice Details":
-            if source == "WhatsApp" and col_g is not None:
-                x = x or col_g
-            else:
-                x = x or pick("Findings", "Finding") or col_g
-        if k == "Action Status":
-            x = x or col_i
-        out[k] = _clean_esc_val(df[x]) if x else ""
-    return out[out["_Patient_Key"].ne("")][cols]
-
-
-def is_valid_email(value):
-    parsed = parseaddr(str(value or "").strip())[1]
-    return bool(parsed and "@" in parsed and "." in parsed.split("@")[-1])
-
-
-def parse_email_list(value):
-    parts = str(value or "").replace(";", ",").split(",")
-    return list(dict.fromkeys(x.strip() for x in parts if is_valid_email(x.strip())))
-
-
-def connect_sendgrid(api_key):
-    server = smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=60)
-    server.ehlo()
-    server.starttls()
-    server.ehlo()
-    server.login("apikey", api_key.strip())
-    return server
-
-
-def _caller_count_table(df, role_label, name_col):
-    if df.empty:
-        return pd.DataFrame(columns=[f"{role_label} Name", "Unique IDs"])
-    role_df = df[df.get("Caller Role", pd.Series("", index=df.index)).eq(role_label)].copy()
-    if role_df.empty and name_col in df.columns:
-        role_df = df[df[name_col].fillna("").astype(str).str.strip().ne("")].copy()
-        caller_series = role_df[name_col].fillna("").astype(str).str.strip()
-    else:
-        caller_series = role_df["Caller"].fillna("").astype(str).str.strip()
-    if role_df.empty:
-        return pd.DataFrame(columns=[f"{role_label} Name", "Unique IDs"])
-    id_series = normalize_identifier(role_df["Identifier"]) if "Identifier" in role_df.columns else pd.Series(role_df.index.astype(str), index=role_df.index)
-    summary = (
-        pd.DataFrame({"Caller": caller_series, "_ID": id_series})
-        .assign(_ID=lambda x: np.where(x["_ID"].ne(""), x["_ID"], x.index.astype(str)))
-        .groupby("Caller", as_index=False)["_ID"]
-        .nunique()
-        .rename(columns={"Caller": f"{role_label} Name", "_ID": "Unique IDs"})
-        .sort_values(["Unique IDs", f"{role_label} Name"], ascending=[False, True])
-        .reset_index(drop=True)
-    )
-    return summary
-
-
-def _df_to_html_table(summary_df, col1_name):
-    if summary_df.empty:
-        return f"<table border='1' cellpadding='6' cellspacing='0' style='border-collapse:collapse;width:100%'><tr><th align='left'>{col1_name}</th><th align='right'>ID Count</th></tr><tr><td colspan='2'>No records</td></tr></table>"
-    rows_html = []
-    for _, r in summary_df.iterrows():
-        rows_html.append(f"<tr><td>{r[col1_name]}</td><td align='right'><b>{int(r['Unique IDs'])}</b></td></tr>")
-    total_cnt = int(summary_df["Unique IDs"].sum())
-    rows_html.append(f"<tr style='background:#f0f2f6'><td><b>Total</b></td><td align='right'><b>{total_cnt}</b></td></tr>")
-    return (
-        f"<table border='1' cellpadding='6' cellspacing='0' style='border-collapse:collapse;width:100%'>"
-        f"<tr style='background:#fafafa'><th align='left'>{col1_name}</th><th align='right'>ID Count</th></tr>"
-        f"{''.join(rows_html)}</table>"
-    )
-
-
-def renewal_report_excel(call_df, current_renewed_df, pending_df):
-    output = io.BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        call_df.drop(columns=["_Patient_Key"], errors="ignore").to_excel(writer, sheet_name="Calling List", index=False)
-        current_renewed_df.drop(columns=["_Patient_Key"], errors="ignore").to_excel(writer, sheet_name="Current Month Renewed", index=False)
-        pending_df.drop(columns=["_Patient_Key"], errors="ignore").to_excel(writer, sheet_name="Reason Pending", index=False)
-        for ws in writer.book.worksheets:
-            ws.freeze_panes = "A2"
-            ws.auto_filter.ref = ws.dimensions
-    return output.getvalue()
-
-
-def build_report_html(call_df, pending_df, renewed_count, reason_form_url=""):
-    high = int(call_df.get("Final Renewal Possibility", pd.Series(dtype=str)).eq("HIGH").sum())
-    moderate = int(call_df.get("Final Renewal Possibility", pd.Series(dtype=str)).eq("MODERATE").sum())
-    low = int(call_df.get("Final Renewal Possibility", pd.Series(dtype=str)).eq("LOW").sum())
-    escalation = int(call_df.get("Escalation Status", pd.Series(dtype=str)).eq("Escalation").sum())
-    generated = datetime.now().strftime("%d-%b-%Y %I:%M %p")
-    clean_url = str(reason_form_url or "").strip()
-    form_block = (
-        f"<p><b>Note:</b> For patients with 3 or more completed renewal calls and no recorded non-renewal reason, please <a href='{clean_url}' target='_blank'>kindly click here to fill reason form</a> so non-renewal tracking remains complete and accurate.</p>"
-        if clean_url else ""
-    )
-    lcm_table = _df_to_html_table(_caller_count_table(call_df, "LCM", "LCM Name"), "LCM Name")
-    hc_table = _df_to_html_table(_caller_count_table(call_df, "HC", "HC Name"), "HC Name")
-    return f"""<html><body style='font-family:Arial;background:#f5f7fb;padding:20px'>
-    <div style='background:white;padding:24px;border-radius:12px;max-width:900px;margin:auto'>
-    <h2 style='color:#b4235a'>Lyfe Renewal Intelligence Report</h2><p>Generated: {generated}</p>
-    <table cellpadding='10' cellspacing='5'><tr><td><b>{len(call_df)}</b><br>Calling List</td><td><b>{renewed_count}</b><br>Renewed</td><td><b>{high}</b><br>High</td><td><b>{moderate}</b><br>Moderate</td><td><b>{low}</b><br>Low</td><td><b>{escalation}</b><br>Escalation</td><td><b>{len(pending_df)}</b><br>Reason Pending</td></tr></table>
-    <h4>LCM Caller Summary (Sorted by ID Count)</h4>
-    {lcm_table}
-    <h4>HC Caller Summary (Sorted by ID Count)</h4>
-    {hc_table}
-    <p><b>Action required:</b> {len(pending_df)} patient(s) have at least 3 completed renewal calls and no non-renewal reason.</p>
-    {form_block}
-    <p>The attached Excel contains Calling List, Current Month Renewed, and Reason Pending sheets.</p>
-    <p>Regards,<br>Lyfe Renewal Intelligence</p></div></body></html>"""
-
-
-def create_report_email(sender, recipients, cc_list, bcc_list, subject, html_body, attachment_bytes, attachment_name):
-    message = MIMEMultipart("mixed")
-    message["From"] = formataddr(("Lyfe Renewal Intelligence", sender))
-    message["To"] = ", ".join(recipients)
-    if cc_list:
-        message["Cc"] = ", ".join(cc_list)
-    if bcc_list:
-        message["Bcc"] = ", ".join(bcc_list)
-    message["Subject"] = subject
-    alternative = MIMEMultipart("alternative")
-    alternative.attach(MIMEText("The detailed renewal report is attached.", "plain", "utf-8"))
-    alternative.attach(MIMEText(html_body, "html", "utf-8"))
-    message.attach(alternative)
-    attachment = MIMEApplication(attachment_bytes, _subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    attachment.add_header("Content-Disposition", "attachment", filename=attachment_name)
-    message.attach(attachment)
-    return message
-
-
-TODAY = today_iso_date()
-
-for k, v in {"uploaded_excel_bytes": None, "uploaded_excel_name": None, "uploaded_excel_date": None, "daily_checked": False}.items():
-    if k not in st.session_state:
-        st.session_state[k] = v
-
-if not st.session_state.daily_checked:
-    cached_bytes, cached_name, cached_date = load_daily_excel(TODAY)
-    if cached_bytes:
-        st.session_state.uploaded_excel_bytes = cached_bytes
-        st.session_state.uploaded_excel_name = cached_name
-        st.session_state.uploaded_excel_date = cached_date
-    st.session_state.daily_checked = True
-else:
-    _cleanup_expired_day(TODAY)
-
-if st.session_state.uploaded_excel_bytes is None:
-    up = st.file_uploader("📂 Upload today's patients_data_2026 Excel", type=["xlsx"])
-    if up is None:
-        st.info(f"Required: {CURRENT_SHEET}, {HISTORY_SHEET}. Optional: Reasons, Escalation Whatsapp, Escalation Mail")
-        st.stop()
-    raw = up.getvalue()
-    save_daily_excel(raw, up.name, TODAY)
-    st.session_state.uploaded_excel_bytes = raw
-    st.session_state.uploaded_excel_name = up.name
-    st.session_state.uploaded_excel_date = TODAY
-    st.session_state.daily_checked = True
-    st.rerun()
-else:
-    a, b, c = st.columns([4, 2, 1])
-    a.success(f"📂 {st.session_state.uploaded_excel_name}")
-    b.info(f"Upload date: {st.session_state.uploaded_excel_date or TODAY}")
-    if c.button("🗑️ Remove"):
-        delete_daily_excel()
-        st.session_state.daily_checked = True
-        st.rerun()
-
-try:
-    xls = pd.ExcelFile(io.BytesIO(st.session_state.uploaded_excel_bytes), engine="openpyxl")
-    current = pd.read_excel(xls, CURRENT_SHEET)
-    history = pd.read_excel(xls, HISTORY_SHEET)
-    lookup = {x.lower().strip(): x for x in xls.sheet_names}
-    whats = pd.read_excel(xls, lookup["escalation whatsapp"]) if "escalation whatsapp" in lookup else pd.DataFrame()
-    mail = pd.read_excel(xls, lookup["escalation mail"]) if "escalation mail" in lookup else pd.DataFrame()
-    reason = pd.DataFrame()
-    for sh in xls.sheet_names:
-        if sh.lower().strip() in [CURRENT_SHEET.lower(), HISTORY_SHEET.lower(), "escalation whatsapp", "escalation mail"]:
-            continue
-        t = pd.read_excel(xls, sh)
-        names = {str(c).lower().strip() for c in t.columns}
-        if names.intersection({"patient id", "patientid", "identifier", "patient identifier"}) and names.intersection({"primary reason", "primary reason for non-renewal", "reason", "renewal reason"}):
-            reason = t
+    status_val = ""
+    for col_name in ("Renewal Status", "Status", "renewal_status"):
+        if col_name in row.index and not is_blank(row[col_name]):
+            status_val = str(row[col_name]).strip().upper()
             break
-except Exception as e:
-    st.exception(e)
-    st.stop()
 
-current, history = clean_df(current), clean_df(history)
-for df in [current, history]:
-    for col in DATE_COLUMNS:
-        if col in df.columns:
-            df[col] = pd.to_datetime(df[col], errors="coerce")
+    if "RENEWED" in status_val and "NON" not in status_val and "UN" not in status_val:
+        return 5.0
 
-escalations = pd.concat([prepare_escalation(whats, "WhatsApp"), prepare_escalation(mail, "Mail")], ignore_index=True)
-reasons = prepare_reason_data(reason)
-cc, devices, vitals = build_components(current)
-hc, h_devices, h_vitals = build_components(history, True)
+    dte = np.nan
+    for col_name in ("Days to Expiry", "Days Left", "Remaining Days", "days_to_expiry"):
+        if col_name in row.index:
+            dte = parse_num(row[col_name], np.nan)
+            if not np.isnan(dte):
+                break
 
-try:
-    model = train_logistic(history, hc)
-except Exception as e:
-    st.error("Logistic model training failed")
-    st.exception(e)
-    st.stop()
-
-mode_col, _ = st.columns([2, 4])
-score_view = mode_col.selectbox(
-    "⚖️ Manual vs Logistic View",
-    ["Manual Only", "Logistic Only", "Combined (50/50)"],
-    index=2,
-)
-
-_, _, _, h_manual = compute_manual_score(history, hc, h_devices, h_vitals)
-h_logistic = predict(history, hc, model).clip(0, 100)
-h_combined = (h_manual * MANUAL_FINAL_WEIGHT + h_logistic * LOGISTIC_FINAL_WEIGHT).clip(0, 100)
-h_active_score = h_manual if score_view == "Manual Only" else h_logistic if score_view == "Logistic Only" else h_combined
-
-history_outcome = renewal_outcome(history)
-history_known_mask = history_outcome.isin([0, 1])
-prediction_actual = history.loc[history_known_mask].copy().reset_index(drop=True)
-if not prediction_actual.empty:
-    active_hist_s = h_active_score.loc[history_known_mask].reset_index(drop=True)
-    prediction_actual["Manual Score"] = h_manual.loc[history_known_mask].reset_index(drop=True).round(1)
-    prediction_actual["Logistic Score"] = h_logistic.loc[history_known_mask].reset_index(drop=True).round(1)
-    prediction_actual["Predicted Score"] = active_hist_s.clip(0, 100).round(1)
-    prediction_actual["Predicted Probability"] = possibility(prediction_actual["Predicted Score"])
-    prediction_actual["Predicted Outcome"] = np.where(prediction_actual["Predicted Score"] > MODERATE_THRESHOLD, "RENEWED", "NOT RENEWED")
-    prediction_actual["Actual Outcome"] = np.where(history_outcome.loc[history_known_mask].reset_index(drop=True).eq(1), "RENEWED", "NOT RENEWED")
-    prediction_actual["Prediction Result"] = np.where(prediction_actual["Predicted Outcome"].eq(prediction_actual["Actual Outcome"]), "CORRECT", "MISS")
-    m_col, m_src = extract_month_year_df(prediction_actual)
-    prediction_actual["Month"] = m_col
-    prediction_actual["Month Source"] = m_src
-
-base, cp, dp, manual = compute_manual_score(current, cc, devices, vitals)
-logistic = predict(current, cc, model).clip(0, 100)
-combined = (manual * MANUAL_FINAL_WEIGHT + logistic * LOGISTIC_FINAL_WEIGHT).clip(0, 100)
-active_score = manual if score_view == "Manual Only" else logistic if score_view == "Logistic Only" else combined
-
-scored = current.copy()
-for f in FACTORS:
-    scored[f"{f} Component Score"] = cc[f].round(1)
-scored["Manual Base Score Before Penalty"] = base.round(1)
-scored["Call Gap Penalty"] = cp
-scored["Device Penalty"] = dp
-scored["Manual Renewal Score"] = manual.round(1)
-scored["Manual Possibility"] = possibility(manual)
-scored["Logistic Model Score"] = logistic.round(1)
-scored["Logistic Possibility"] = possibility(logistic)
-scored["Logistic Prediction"] = logistic_label(logistic)
-scored["Combined Renewal Score"] = combined.round(1)
-scored["Final Renewal Score"] = active_score.round(1)
-scored["Final Renewal Possibility"] = possibility(active_score)
-assigned_callers, assigned_roles = assign_callers_50_50(scored)
-scored["Caller"] = assigned_callers
-scored["Caller Role"] = assigned_roles
-scored["Positive Highlights"] = scored.apply(positive_highlights, axis=1)
-scored["Risk Factors"] = scored.apply(risk_factors, axis=1)
-scored["Suggested Renewal Pitch"] = scored.apply(suggested_pitch, axis=1)
-scored["_Patient_Key"] = normalize_identifier(scored.get("Identifier", pd.Series("", index=scored.index)))
-scored = scored.merge(reasons, on="_Patient_Key", how="left")
-scored["Reason"] = scored["Reason"].fillna("").astype(str).str.strip()
-
-sys = first_numeric(scored, ["System Renewal Calls Completed", "Renewal Calls Completed"])
-statuses = [c for c in ["Renewal Call 1 Status", "Renewal Call 2 Status", "Renewal Call 3 Status"] if c in scored.columns]
-fallback = sum(scored[c].fillna("").astype(str).str.upper().eq("COMPLETED").astype(int) for c in statuses) if statuses else pd.Series(0, index=scored.index)
-scored["Renewal Calls Completed Count"] = sys.fillna(fallback).fillna(0).astype(int)
-
-is_renewed = scored["Renewal Status"].fillna("").astype(str).str.upper().eq("RENEWED") if "Renewal Status" in scored.columns else pd.Series(False, index=scored.index)
-current_renewed_df = scored[is_renewed].copy()
-eligible = scored[~is_renewed].copy()
-received = eligible[eligible["Reason"].ne("")].copy()
-call_list = eligible[eligible["Reason"].eq("")].copy()
-call_list["Reason Status"] = np.where(call_list["Renewal Calls Completed Count"] >= 3, "REASON PENDING", "")
-pending = call_list[call_list["Renewal Calls Completed Count"] >= 3].copy()
-
-keys = set(escalations["_Patient_Key"].dropna().astype(str))
-call_list["Escalation Status"] = np.where(call_list["_Patient_Key"].isin(keys), "Escalation", "No Escalation")
-pending["Escalation Status"] = np.where(pending["_Patient_Key"].isin(keys), "Escalation", "No Escalation")
-
-st.markdown("### 🔎 Call List Filters")
-filtered = call_list.copy()
-boxes = st.columns(7)
-for box, (col, label) in zip(
-    boxes[:6],
-    [
-        ("Source", "📌 Source"),
-        ("Escalation Status", "🚨 Escalation"),
-        ("Caller", "📞 Caller"),
-        ("Manual Possibility", "Manual Level"),
-        ("Logistic Possibility", "Logistic Level"),
-        ("Final Renewal Possibility", "Active/Final Level"),
-    ],
-):
-    opts = sorted(filtered[col].dropna().astype(str).unique()) if col in filtered.columns else []
-    sel = box.multiselect(label, opts)
-    if sel:
-        filtered = filtered[filtered[col].astype(str).isin(sel)]
-q = boxes[6].text_input("Identifier / Name").lower().strip()
-if q:
-    filtered = filtered[
-        filtered.get("Identifier", "").astype(str).str.lower().str.contains(q, regex=False)
-        | filtered.get("Patient Name", "").astype(str).str.lower().str.contains(q, regex=False)
-    ]
-
-hc_lcm_cols = st.columns(2)
-sel_hc = hc_lcm_cols[0].multiselect(
-    "🩺 HC Name Filter",
-    sorted(call_list["HC Name"].dropna().astype(str).str.strip().replace("", np.nan).dropna().unique()) if "HC Name" in call_list.columns else [],
-)
-sel_lcm = hc_lcm_cols[1].multiselect(
-    "📋 LCM Name Filter",
-    sorted(call_list["LCM Name"].dropna().astype(str).str.strip().replace("", np.nan).dropna().unique()) if "LCM Name" in call_list.columns else [],
-)
-if sel_hc and "HC Name" in filtered.columns:
-    filtered = filtered[filtered["HC Name"].fillna("").astype(str).str.strip().isin(sel_hc)]
-if sel_lcm and "LCM Name" in filtered.columns:
-    filtered = filtered[filtered["LCM Name"].fillna("").astype(str).str.strip().isin(sel_lcm)]
-
-if (sel_hc or sel_lcm) and not history.empty:
-    hist_sub = history.copy()
-    cond = pd.Series(False, index=hist_sub.index)
-    if sel_hc and "HC Name" in hist_sub.columns:
-        cond = cond | hist_sub["HC Name"].fillna("").astype(str).str.strip().isin(sel_hc)
-    if sel_lcm and "LCM Name" in hist_sub.columns:
-        cond = cond | hist_sub["LCM Name"].fillna("").astype(str).str.strip().isin(sel_lcm)
-    past_matches = hist_sub[cond]
-    with st.expander(f"🕒 Past Renewal History ({HISTORY_SHEET}) for Selected HC/LCM ({len(past_matches)} records)", expanded=True):
-        if past_matches.empty:
-            st.info("No past renewal history found for the selected HC/LCM.")
+    if not np.isnan(dte):
+        if dte <= 0:
+            score += 35.0
+        elif dte <= 7:
+            score += 28.0
+        elif dte <= 15:
+            score += 20.0
+        elif dte <= 30:
+            score += 12.0
         else:
-            st.dataframe(past_matches, use_container_width=True, hide_index=True)
+            score += 5.0
+    else:
+        score += 15.0
 
-m = st.columns(6)
-m[0].metric("Call List", len(filtered))
-m[1].metric("Manual High", int(filtered["Manual Possibility"].eq("HIGH").sum()))
-m[2].metric("Logistic High", int(filtered["Logistic Possibility"].eq("HIGH").sum()))
-m[3].metric("Active High", int(filtered["Final Renewal Possibility"].eq("HIGH").sum()))
-m[4].metric("Escalation", int(filtered["Escalation Status"].eq("Escalation").sum()))
-m[5].metric("No Escalation", int(filtered["Escalation Status"].eq("No Escalation").sum()))
+    call_cols = [
+        c
+        for c in row.index
+        if "call" in _norm_col(c) or "connect" in _norm_col(c) or "attempt" in _norm_col(c)
+    ]
+    for c in call_cols[:2]:
+        v = parse_num(row[c], np.nan)
+        if not np.isnan(v):
+            if v == 0:
+                score += 15.0
+            elif v < 2:
+                score += 8.0
+            break
 
-t1, t2, t3, t4, t5, t6, t7 = st.tabs([
-    "📞 Renewal Call List", "⏳ Reason Pending", "👤 Patient Drill-down",
-    "🧠 Logistic Model", "🎯 Prediction vs Actual", "📊 Component Scores", "✉️ Email Report"
-])
+    text_blob = " ".join(
+        str(row[c]).lower()
+        for c in row.index
+        if not is_blank(row[c])
+        and any(k in _norm_col(c) for k in ("reason", "remark", "comment", "feedback", "escalation", "status", "risk"))
+    )
+    if any(w in text_blob for w in ("escalat", "cancel", "refund", "not interested", "expensive", "dissatisf", "churn", "complain")):
+        score += 25.0
+    elif any(w in text_blob for w in ("follow up", "followup", "busy", "call back", "callback", "later", "pending")):
+        score += 10.0
 
-with t1:
-    st.dataframe(filtered.sort_values("Final Renewal Score", ascending=False), use_container_width=True, hide_index=True, height=620)
-    st.download_button(
-        "Download CSV",
-        filtered.drop(columns=["_Patient_Key"], errors="ignore").to_csv(index=False).encode("utf-8-sig"),
-        "renewal_call_list.csv",
+    past_cols = [c for c in row.index if "past" in _norm_col(c) and ("renew" in _norm_col(c) or "count" in _norm_col(c))]
+    for c in past_cols[:1]:
+        v = parse_num(row[c], np.nan)
+        if not np.isnan(v) and v >= 1:
+            score = max(0.0, score - 8.0)
+
+    return round(float(np.clip(score, 0.0, 100.0)), 2)
+
+
+def fit_logistic_risk_probability(df):
+    """
+    Fits a lightweight logistic regression model to estimate churn/non-renewal probability (0..100%).
+    """
+    manual = df["_manual_score"].astype(float).values
+    fallback_prob = np.clip(manual / 100.0, 0.02, 0.98)
+
+    if len(df) < 12:
+        return np.round(fallback_prob * 100.0, 2)
+
+    feat_cols = ["manual_score"]
+    num_df = pd.DataFrame(index=df.index)
+    num_df["manual_score"] = manual
+
+    for cand in ("Days to Expiry", "Past Renewal Count", "Call Attempts", "Engagement Score"):
+        col = find_col(df, [cand])
+        if col:
+            s = df[col].apply(lambda x: parse_num(x, np.nan))
+            med = float(s.median()) if s.notna().any() else 0.0
+            feat_name = _norm_col(col)
+            num_df[feat_name] = s.fillna(med)
+            feat_cols.append(feat_name)
+
+    X = num_df[feat_cols].fillna(0.0).values
+    status_col = find_col(df, ["Renewal Status", "Status"])
+    if status_col:
+        st_series = df[status_col].astype(str).str.strip().str.upper()
+        y = ((manual >= 55.0) | st_series.str.contains("NON|UN|CHURN|OVERDUE", regex=True)).astype(int).values
+    else:
+        y = (manual >= 55.0).astype(int).values
+
+    if len(np.unique(y)) < 2:
+        return np.round(fallback_prob * 100.0, 2)
+
+    try:
+        clf = LogisticRegression(max_iter=300)
+        clf.fit(X, y)
+        probs = clf.predict_proba(X)[:, 1] * 100.0
+        return np.round(np.clip(probs, 1.0, 99.0), 2)
+    except Exception:
+        return np.round(fallback_prob * 100.0, 2)
+
+
+def assign_50_50_lcm_hc(df):
+    """
+    Assigns calling list rows 50/50 count-wise between LCM and HC.
+    """
+    out = df.copy()
+    n = len(out)
+    if n == 0:
+        out["Assigned Role"] = []
+        out["Assigned Owner"] = []
+        return out
+
+    lcm_col = find_col(out, ["LCM Name", "LCM", "Lifecycle Manager", "Assigned LCM"])
+    hc_col = find_col(out, ["HC Name", "HC", "Health Coach", "Assigned HC"])
+
+    lcm_pool = [str(x).strip() for x in out[lcm_col].dropna().unique() if not is_blank(x)] if lcm_col else []
+    if not lcm_pool:
+        lcm_pool = ["LCM Team"]
+
+    hc_pool = [str(x).strip() for x in out[hc_col].dropna().unique() if not is_blank(x)] if hc_col else []
+    if not hc_pool:
+        hc_pool = ["HC Team"]
+
+    half = n // 2
+    roles = ["LCM"] * half + ["HC"] * (n - half)
+
+    owners = []
+    lcm_idx = 0
+    hc_idx = 0
+    for idx, r in enumerate(roles):
+        row = out.iloc[idx]
+        if r == "LCM":
+            row_val = str(row[lcm_col]).strip() if lcm_col and not is_blank(row[lcm_col]) else ""
+            owners.append(row_val if row_val else lcm_pool[lcm_idx % len(lcm_pool)])
+            lcm_idx += 1
+        else:
+            row_val = str(row[hc_col]).strip() if hc_col and not is_blank(row[hc_col]) else ""
+            owners.append(row_val if row_val else hc_pool[hc_idx % len(hc_pool)])
+            hc_idx += 1
+
+    out["Assigned Role"] = roles
+    out["Assigned Owner"] = owners
+    return out
+
+
+@st.cache_data(show_spinner=False)
+def load_and_process_workbook(file_bytes):
+    xl = pd.ExcelFile(io.BytesIO(file_bytes), engine="openpyxl")
+    sheet_names = xl.sheet_names
+
+    def pick_sheet(keywords):
+        for kw in keywords:
+            for s in sheet_names:
+                if kw.lower() in s.lower():
+                    return s
+        return None
+
+    curr_sheet = pick_sheet(["Current_Renewal_Patients", "Current Renewal", "Renewal_Patients", "Current"]) or sheet_names[0]
+    hist_sheet = pick_sheet(["Historical_Renewed", "Historical", "Renewed_History"])
+    reasons_sheet = pick_sheet(["Reasons", "Non-renewal", "Non Renewal", "Reason"])
+    esc_wa_sheet = pick_sheet(["Escalation Whatsapp", "Escalation WhatsApp", "Whatsapp", "WhatsApp"])
+    esc_mail_sheet = pick_sheet(["Escalation Mail", "Escalation Email", "Mail"])
+
+    current_df = xl.parse(curr_sheet)
+    current_df.columns = [str(c).strip() for c in current_df.columns]
+
+    historical_df = xl.parse(hist_sheet) if hist_sheet else pd.DataFrame()
+    if not historical_df.empty:
+        historical_df.columns = [str(c).strip() for c in historical_df.columns]
+
+    reasons_df = xl.parse(reasons_sheet) if reasons_sheet else pd.DataFrame()
+    if not reasons_df.empty:
+        reasons_df.columns = [str(c).strip() for c in reasons_df.columns]
+
+    esc_wa_df = xl.parse(esc_wa_sheet) if esc_wa_sheet else pd.DataFrame()
+    if not esc_wa_df.empty:
+        esc_wa_df.columns = [str(c).strip() for c in esc_wa_df.columns]
+
+    esc_mail_df = xl.parse(esc_mail_sheet) if esc_mail_sheet else pd.DataFrame()
+    if not esc_mail_df.empty:
+        esc_mail_df.columns = [str(c).strip() for c in esc_mail_df.columns]
+
+    # Past renewal count, dates & last date from Historical_Renewed
+    id_col_curr = find_col(current_df, ["Patient ID", "Client ID", "Member ID", "ID"])
+    id_col_hist = find_col(historical_df, ["Patient ID", "Client ID", "Member ID", "ID"]) if not historical_df.empty else None
+    date_col_hist = (
+        find_col(historical_df, ["Actual Renewal Date", "Renewal Invoice Date", "Renewal Date", "Invoice Date"])
+        if not historical_df.empty
+        else None
     )
 
-with t2:
-    st.metric("Reason Pending", len(pending))
-    if DEFAULT_REASON_FORM_URL:
-        st.markdown(f"[📝 Open Reason Form]({DEFAULT_REASON_FORM_URL})")
-    st.dataframe(pending, use_container_width=True, hide_index=True)
+    past_counts_map = {}
+    past_dates_map = {}
+    last_renew_map = {}
 
-with t3:
-    mode = st.radio("🚨 Escalation Filter", ["All Patients", "Escalation Patients", "No Escalation Patients"], horizontal=True)
-    d = filtered.copy()
-    if mode == "Escalation Patients":
-        d = d[d["Escalation Status"].eq("Escalation")]
-    if mode == "No Escalation Patients":
-        d = d[d["Escalation Status"].eq("No Escalation")]
-    if d.empty:
-        st.info("No patient found")
+    if id_col_hist:
+        hist_keys = historical_df[id_col_hist].dropna().astype(str).str.strip()
+        past_counts_map = hist_keys.value_counts().to_dict()
+
+        if date_col_hist:
+            tmp_h = historical_df[[id_col_hist, date_col_hist]].copy()
+            tmp_h["_id"] = tmp_h[id_col_hist].astype(str).str.strip()
+            tmp_h["_dt"] = tmp_h[date_col_hist].apply(parse_dt)
+            tmp_h = tmp_h.dropna(subset=["_id", "_dt"]).sort_values("_dt")
+            for pid, grp in tmp_h.groupby("_id"):
+                dts = grp["_dt"].dt.strftime("%Y-%m-%d").unique().tolist()
+                past_dates_map[pid] = ", ".join(dts)
+                last_renew_map[pid] = dts[-1]
+
+    if id_col_curr:
+        curr_ids = current_df[id_col_curr].astype(str).str.strip()
+        current_df["Past Renewal Count"] = curr_ids.map(lambda k: int(past_counts_map.get(k, 0)))
+        current_df["Past Renewal Dates"] = curr_ids.map(lambda k: past_dates_map.get(k, ""))
+        current_df["Last Past Renewal Date"] = curr_ids.map(lambda k: last_renew_map.get(k, ""))
     else:
-        choices = d.apply(lambda r: f"{r.get('Identifier','')} | {r.get('Patient Name','')} | {r.get('Escalation Status','')}", axis=1).tolist()
-        choice = st.selectbox("Select patient", choices)
-        row = d.iloc[choices.index(choice)]
+        current_df["Past Renewal Count"] = 0
+        current_df["Past Renewal Dates"] = ""
+        current_df["Last Past Renewal Date"] = ""
 
-        a, b, c, e, f = st.columns(5)
-        a.metric("Manual", f"{num(row, 'Manual Renewal Score', 0):.1f} ({row.get('Manual Possibility', '')})")
-        b.metric("Logistic", f"{num(row, 'Logistic Model Score', 0):.1f} ({row.get('Logistic Possibility', '')})")
-        c.metric("Final", f"{num(row, 'Final Renewal Score', 0):.1f} ({row.get('Final Renewal Possibility', '')})")
-        e.metric("Caller", row.get("Caller", ""))
-        f.metric("Escalation", row.get("Escalation Status"))
+    current_df["Is Multiple Renewal"] = current_df["Past Renewal Count"].apply(lambda x: "Yes" if parse_num(x, 0) >= 2 else "No")
 
-        st.markdown("### 📞 Renewal Call Talking Points")
-        st.markdown(f"**Positive Highlights:** {row.get('Positive Highlights','')}")
-        st.markdown(f"**Risk Factors:** {row.get('Risk Factors','')}")
-        st.info(f"💬 **Suggested Renewal Pitch:** {row.get('Suggested Renewal Pitch','')}")
+    # Scores
+    current_df["_manual_score"] = current_df.apply(compute_fixed_manual_score, axis=1)
+    current_df["Risk Probability (%)"] = fit_logistic_risk_probability(current_df)
+    current_df["Priority Score"] = np.round(
+        0.55 * current_df["_manual_score"] + 0.45 * current_df["Risk Probability (%)"], 2
+    )
 
-        ns_notes = not_suggested_simple(row)
-        if ns_notes:
-            st.markdown(
-                f"<div style='color:#c62828;font-weight:600;margin-top:-6px;margin-bottom:10px'>"
-                f"Not Suggested: {', '.join(ns_notes)}"
-                f"</div>",
-                unsafe_allow_html=True,
+    def risk_bucket(p):
+        if p >= 65.0:
+            return "High"
+        if p >= 35.0:
+            return "Moderate"
+        return "Low"
+
+    current_df["Risk Tier"] = current_df["Priority Score"].apply(risk_bucket)
+
+    # Renewed vs Calling List
+    status_col = find_col(current_df, ["Renewal Status", "Status"])
+    if status_col:
+        st_upper = current_df[status_col].astype(str).str.strip().str.upper()
+        renewed_mask = st_upper.str.contains("^RENEWED$", regex=True) | (
+            st_upper.str.contains("RENEW", regex=True) & ~st_upper.str.contains("NON|UN|NOT|PENDING|DUE", regex=True)
+        )
+    else:
+        renewed_mask = pd.Series(False, index=current_df.index)
+
+    renewed_df = current_df[renewed_mask].copy()
+    calling_df = current_df[~renewed_mask].copy().sort_values(by="Priority Score", ascending=False).reset_index(drop=True)
+    calling_df = assign_50_50_lcm_hc(calling_df)
+
+    # Defer last 3 NPS columns from active default view
+    nps_cols = [c for c in current_df.columns if "nps" in _norm_col(c)]
+    deferred_nps_cols = nps_cols[-3:] if len(nps_cols) >= 3 else nps_cols
+
+    return {
+        "sheet_names": sheet_names,
+        "current_df": current_df,
+        "historical_df": historical_df,
+        "reasons_df": reasons_df,
+        "esc_wa_df": esc_wa_df,
+        "esc_mail_df": esc_mail_df,
+        "renewed_df": renewed_df,
+        "calling_df": calling_df,
+        "deferred_nps_cols": deferred_nps_cols,
+    }
+
+
+def build_report_excel(calling_df, renewed_df, current_df):
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        calling_df.drop(columns=["_manual_score"], errors="ignore").to_excel(
+            writer, sheet_name="Calling_List", index=False
+        )
+        renewed_df.drop(columns=["_manual_score"], errors="ignore").to_excel(
+            writer, sheet_name="Renewed_Patients", index=False
+        )
+        current_df.drop(columns=["_manual_score"], errors="ignore").to_excel(
+            writer, sheet_name="All_Current_Patients", index=False
+        )
+    buf.seek(0)
+    return buf.getvalue()
+
+
+def build_report_html(report_date_str, calling_df, renewed_df, high_cnt, mod_cnt, low_cnt, esc_cnt):
+    lcm_cnt = int((calling_df["Assigned Role"] == "LCM").sum()) if "Assigned Role" in calling_df.columns else 0
+    hc_cnt = int((calling_df["Assigned Role"] == "HC").sum()) if "Assigned Role" in calling_df.columns else 0
+
+    owner_rows = ""
+    if "Assigned Owner" in calling_df.columns and not calling_df.empty:
+        top_owners = calling_df["Assigned Owner"].value_counts().head(15)
+        for owner_name, cnt in top_owners.items():
+            owner_rows += (
+                f"<tr><td style='padding:6px 10px;border-bottom:1px solid #e5e7eb;'>{owner_name}</td>"
+                f"<td style='padding:6px 10px;border-bottom:1px solid #e5e7eb;text-align:right;font-weight:700;'>{int(cnt)}</td></tr>"
             )
 
-        plan_label = str(row.get("Current Plan Name", "") or "").strip()
-        ctx_left, ctx_right = st.columns([3, 2])
-        with ctx_left:
-            st.markdown("### 📋 Patient context")
-        with ctx_right:
-            if plan_label:
-                st.markdown(
-                    f"<div style='text-align:right;padding-top:14px;font-weight:600;color:#1f2937'>"
-                    f"Plan Name: {plan_label}"
-                    f"</div>",
-                    unsafe_allow_html=True,
-                )
+    if not owner_rows:
+        owner_rows = "<tr><td colspan='2' style='padding:8px 10px;color:#6b7280;'>No calling records available.</td></tr>"
 
-        detail_sections = {
-            "📅 Plan & Renewal": [
-                "Source", "Email", "Caller", "Caller Role", "HC Name", "LCM Name",
-                "Current Plan Name", "Current Plan Duration",
-                "Subscription Start Date", "Subscription End Date", "Days Remaining",
-                "Days to / Since Plan Expiry", "Renewal Status", "Actual Renewal Date",
-                "Renewal Invoice Date", "Next Plan Name", "Next Plan Start Date", "Next Plan End Date",
-                "System Renewal Calls Scheduled", "System Renewal Calls Completed",
-                "System Renewal Calls Remaining", "System Renewal Follow Up Status",
-                "Renewal Call 1 Date", "Renewal Call 1 Status", "Renewal Call 1 Subject", "Renewal Call 1 Role",
-                "Renewal Call 2 Date", "Renewal Call 2 Status", "Renewal Call 2 Subject", "Renewal Call 2 Role",
-                "Renewal Call 3 Date", "Renewal Call 3 Status", "Renewal Call 3 Subject", "Renewal Call 3 Role",
-                "Last Renewal Call Date", "Last Completed Renewal Call Date",
-            ],
-            "📞 Service Calls": [
-                "Last Completed Call Date", "Days Since Last Completed Call",
-                "LCM Calls Scheduled", "LCM Calls Completed", "LCM Completion %",
-                "HC Calls Scheduled", "HC Calls Completed", "HC Completion %",
-                "CT Calls Scheduled", "CT Calls Completed", "CT Completion %", "CT Physio Name",
-                "Psychotherapist Sessions Scheduled", "Psychotherapist Sessions Completed",
-                "Psychotherapist Completion %", "Psychotherapist Engagement",
-            ],
-            "⚖️ Weight Details": [
-                "Initial Active Weight (kg)", "Initial Active Weight Date", "Initial Active Weight Status",
-                "Latest Active Weight (kg)", "Latest Active Weight Date", "Latest Active Weight Status",
-                "Total Active Weight Readings - Subscription", "Weight Reduction (kg)",
-                "Weight Change %", "Weight Trend",
-            ],
-            "🩺 SBP Details": [
-                "Initial SBP", "Initial SBP Date", "Initial SBP Status",
-                "Current SBP", "Current SBP Date", "Current SBP Status",
-                "SBP Reduction from Initial", "SBP Change %", "SBP Trend",
-            ],
-            "🧪 LDL Details": [
-                "Initial LDL", "Initial LDL Date", "Current LDL", "Current LDL Date",
-                "LDL Reduction from Initial", "LDL Change %", "LDL Trend",
-            ],
-            "🩸 HbA1c Details": [
-                "Initial HbA1c", "Initial HbA1c Date", "Current HbA1c", "Current HbA1c Date",
-                "HbA1c Reduction from Initial", "HbA1c Change %", "HbA1c Trend",
-            ],
-            "📟 Devices & Vitals": [
-                "Active Device Count", "Active Devices", "BP Monitor Available", "Weight Scale Available",
-                "Glucometer Available", "Oximeter Available", "BP Readings - Last 30 Days",
-                "Weight Readings - Last 30 Days", "Glucose Readings - Last 30 Days",
-                "SpO2 Readings - Last 30 Days", "Heart Rate Readings - Last 30 Days",
-                "Total Relevant Vitals - Last 30 Days", "Last Vital Date", "Days Since Last Vital",
-                "Vital Devices Available", "Devices With Recent Vitals", "Device Vital Coverage %",
-                "Vital Engagement Status",
-            ],
-            "⭐ NPS & Feedback": [
-                "Latest NPS Score", "Latest NPS Category", "Latest NPS Date",
-                "Latest NPS Comments", "Latest NPS Data Source", "Average NPS Score",
-                "Total NPS Responses", "Promoter Responses", "Passive Responses", "Detractor Responses",
-                "Overall Service Feedback", "Health Coach Feedback", "LCM Feedback",
-                "Cardio Therapy Feedback", "Meditation Feedback", "Monitoring Devices Feedback",
-                "Lyfe App Feedback", "Alert Management Feedback",
-            ],
-        }
-        for section_name, section_fields in detail_sections.items():
-            visible_fields = [field for field in section_fields if field in row.index]
-            if visible_fields:
-                with st.expander(section_name, expanded=(section_name == "📅 Plan & Renewal")):
-                    sec_df = pd.DataFrame([
-                        {"Field": field, "Value": "" if pd.isna(row[field]) else str(row[field])}
-                        for field in visible_fields
-                    ])
-                    st.dataframe(sec_df, use_container_width=True, hide_index=True)
+    return f"""
+    <html>
+    <body style="font-family: Arial, sans-serif; color: #111827; line-height: 1.5;">
+        <h2 style="color: #be123c; margin-bottom: 4px;">Lyfe Renewal Intelligence Report</h2>
+        <p style="color: #4b5563; margin-top: 0;">Report Date: <strong>{report_date_str}</strong></p>
 
-        p_key = row["_Patient_Key"]
-        p_esc = escalations[escalations["_Patient_Key"] == p_key]
-        if not p_esc.empty:
-            st.markdown("### 🚨 Escalation Details")
-            st.dataframe(p_esc.drop(columns=["_Patient_Key"], errors="ignore"), use_container_width=True, hide_index=True)
+        <table cellpadding="8" cellspacing="0" border="1" style="border-collapse:collapse;border-color:#d1d5db;margin:14px 0;">
+            <tr style="background:#f3f4f6;">
+                <th>Calling List</th>
+                <th>Renewed</th>
+                <th>High</th>
+                <th>Moderate</th>
+                <th>Low</th>
+                <th>Escalation</th>
+                <th>50/50 Split (LCM / HC)</th>
+            </tr>
+            <tr>
+                <td style="text-align:center;font-weight:bold;">{len(calling_df)}</td>
+                <td style="text-align:center;font-weight:bold;">{len(renewed_df)}</td>
+                <td style="text-align:center;">{high_cnt}</td>
+                <td style="text-align:center;">{mod_cnt}</td>
+                <td style="text-align:center;">{low_cnt}</td>
+                <td style="text-align:center;">{esc_cnt}</td>
+                <td style="text-align:center;">{lcm_cnt} / {hc_cnt}</td>
+            </tr>
+        </table>
 
-        if p_key and not history.empty and "Identifier" in history.columns:
-            p_hist = history[normalize_identifier(history["Identifier"]).eq(p_key)]
-            if not p_hist.empty:
-                st.markdown(f"### 🕒 Past Renewal History ({HISTORY_SHEET})")
-                st.dataframe(p_hist, use_container_width=True, hide_index=True)
+        <h3 style="margin-bottom:6px;">Caller Summary (Top 15 by ID Count)</h3>
+        <table cellpadding="0" cellspacing="0" style="border-collapse:collapse;border:1px solid #e5e7eb;min-width:320px;">
+            <tr style="background:#f9fafb;border-bottom:2px solid #d1d5db;">
+                <th style="padding:8px 10px;text-align:left;">Assigned Owner</th>
+                <th style="padding:8px 10px;text-align:right;">ID Count</th>
+            </tr>
+            {owner_rows}
+        </table>
 
-with t4:
-    st.subheader("🧠 Logistic Regression Model")
-    mc1, mc2, mc3, mc4, mc5 = st.columns(5)
-    mc1.metric("Training Rows", model["training_rows"])
-    mc2.metric("Renewed Rows", model["renewed_rows"])
-    mc3.metric("Not Renewed Rows", model["not_renewed_rows"])
-    mc4.metric("Accuracy", f"{model['accuracy']:.1f}%")
-    mc5.metric("ROC AUC", f"{model['auc']:.3f}")
-    coef_df = pd.DataFrame({
-        "Feature": MODEL_FEATURES,
-        "Weight": model["coefficients"][1:],
-        "Mean": model["means"],
-        "SD": model["sds"],
-    }).sort_values("Weight", ascending=False)
-    st.dataframe(coef_df, use_container_width=True, hide_index=True)
+        <p style="margin-top:16px;font-size:13px;color:#374151;">
+            Non-Renewal Reason Form: <a href="{DEFAULT_REASON_FORM_URL}">Open Non-Renewal Reason Form</a>
+        </p>
+    </body>
+    </html>
+    """
 
-with t5:
-    mode_tag = "Manual" if score_view == "Manual Only" else "Logistic" if score_view == "Logistic Only" else "Combined"
-    st.subheader(f"🎯 Historical Prediction vs Actual ({mode_tag})")
-    if prediction_actual.empty:
-        st.info("No historical records with known Renewal Outcome found.")
+
+def send_report_email(
+    smtp_host,
+    smtp_port,
+    username,
+    password,
+    sender,
+    to_list,
+    cc_list,
+    bcc_list,
+    subject,
+    html_body,
+    attachment_bytes,
+    attachment_name,
+):
+    msg = MIMEMultipart()
+    msg["From"] = sender
+    msg["To"] = ", ".join(to_list)
+    if cc_list:
+        msg["Cc"] = ", ".join(cc_list)
+    msg["Subject"] = subject
+
+    msg.attach(MIMEText(html_body, "html", "utf-8"))
+
+    part = MIMEBase("application", "vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    part.set_payload(attachment_bytes)
+    encoders.encode_base64(part)
+    part.add_header("Content-Disposition", f'attachment; filename="{attachment_name}"')
+    msg.attach(part)
+
+    recipients = list(dict.fromkeys(to_list + cc_list + bcc_list))
+    with smtplib.SMTP(smtp_host, int(smtp_port), timeout=30) as server:
+        server.ehlo()
+        server.starttls()
+        server.login(username, password)
+        server.sendmail(sender, recipients, msg.as_string())
+
+
+# -----------------------------------------------------------------------------
+# Header & 1-Day Upload Section
+# -----------------------------------------------------------------------------
+st.markdown('<div class="app-title">🩺 Lyfe Renewal Intelligence</div>', unsafe_allow_html=True)
+st.markdown(
+    '<div class="app-subtitle">Daily Excel upload (1-day same-day cache) → Fixed manual score + Logistic Regression → 50/50 LCM/HC renewal call list</div>',
+    unsafe_allow_html=True,
+)
+
+today_str = _today_day_key()
+existing_bytes, existing_meta = load_daily_excel()
+
+col_up, col_info = st.columns([2.2, 1.3], gap="large")
+with col_up:
+    uploaded_file = st.file_uploader(
+        f"Upload today's patients_data_{today_str.replace('-', '_')} Excel (saved for today only)",
+        type=["xlsx"],
+        accept_multiple_files=False,
+        key="daily_xlsx_uploader",
+    )
+    if uploaded_file is not None:
+        raw_bytes = uploaded_file.getvalue()
+        saved_meta = save_daily_excel(raw_bytes, uploaded_file.name)
+        existing_bytes, existing_meta = raw_bytes, saved_meta
+        st.success(f"Saved for today ({today_str}): `{saved_meta['filename']}`")
+
+with col_info:
+    if existing_meta:
+        st.markdown(
+            f"""
+            <div class="info-banner">
+                <strong>Active 1-Day Cache ({existing_meta.get('day_key', today_str)})</strong><br/>
+                File: <code>{existing_meta.get('filename', 'latest_patients_data.xlsx')}</code><br/>
+                Saved at: <code>{existing_meta.get('uploaded_at', '')}</code>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        if st.button("Clear Today's Cached File", use_container_width=True):
+            clear_daily_excel()
+            st.rerun()
     else:
-        month_dt_map = {}
-        for m_str in prediction_actual["Month"].dropna().unique():
-            m_clean = str(m_str).strip()
-            if m_clean:
-                try:
-                    month_dt_map[m_clean] = datetime.strptime(m_clean, "%b %Y")
-                except ValueError:
-                    month_dt_map[m_clean] = datetime.min
-        available_months = sorted(month_dt_map.keys(), key=lambda x: month_dt_map[x], reverse=True)
-        default_month_idx = 1 if "Nov 2026" in available_months else 0
-
-        f_col1, f_col2, f_col3 = st.columns(3)
-        selected_month = f_col1.selectbox("📅 Select Month & Year", ["All Months"] + available_months, index=default_month_idx)
-        selected_level = f_col2.selectbox(f"📊 {mode_tag} Level", ["All", "HIGH", "MODERATE", "LOW"])
-        selected_res = f_col3.selectbox("✅ Prediction Result", ["All", "CORRECT", "MISS"])
-
-        pa_month_df = prediction_actual.copy()
-        if selected_month != "All Months":
-            pa_month_df = pa_month_df[pa_month_df["Month"].eq(selected_month)]
-
-        total_actual_renewed = int(pa_month_df["Actual Outcome"].eq("RENEWED").sum())
-        caught_renewed = int(
-            pa_month_df["Predicted Outcome"].eq("RENEWED").mul(pa_month_df["Actual Outcome"].eq("RENEWED")).sum()
+        st.markdown(
+            f"""
+            <div class="info-banner">
+                <strong>No file cached for today ({today_str})</strong><br/>
+                Upload today's <code>.xlsx</code> file to generate the calling list and insights. Data resets automatically on the next day.
+            </div>
+            """,
+            unsafe_allow_html=True,
         )
-        missed_renewed = int(
-            pa_month_df["Predicted Outcome"].eq("NOT RENEWED").mul(pa_month_df["Actual Outcome"].eq("RENEWED")).sum()
+
+if not existing_bytes:
+    st.info("Required sheets: `Current_Renewal_Patients`, `Historical_Renewed_2026`. Optional: `Reasons`, `Escalation Whatsapp`, `Escalation Mail`.")
+    st.stop()
+
+# -----------------------------------------------------------------------------
+# Process Workbook & Filters
+# -----------------------------------------------------------------------------
+data = load_and_process_workbook(existing_bytes)
+current_df = data["current_df"]
+calling_df = data["calling_df"]
+renewed_df = data["renewed_df"]
+historical_df = data["historical_df"]
+reasons_df = data["reasons_df"]
+esc_wa_df = data["esc_wa_df"]
+esc_mail_df = data["esc_mail_df"]
+deferred_nps_cols = data["deferred_nps_cols"]
+
+st.markdown("---")
+f_col1, f_col2, f_col3, f_col4 = st.columns([1.2, 1.2, 1.2, 1.4])
+with f_col1:
+    role_filter = st.selectbox("Assigned Role (50/50)", ["All", "LCM", "HC"], index=0)
+with f_col2:
+    tier_filter = st.multiselect("Risk Tier", ["High", "Moderate", "Low"], default=["High", "Moderate", "Low"])
+with f_col3:
+    include_deferred_nps = st.checkbox("Show Deferred Last 3 NPS", value=False)
+with f_col4:
+    search_q = st.text_input("Search Patient / ID / Owner", value="", placeholder="Type name, ID, or owner...")
+
+filtered_calling = calling_df.copy()
+if role_filter != "All" and "Assigned Role" in filtered_calling.columns:
+    filtered_calling = filtered_calling[filtered_calling["Assigned Role"] == role_filter]
+if tier_filter and "Risk Tier" in filtered_calling.columns:
+    filtered_calling = filtered_calling[filtered_calling["Risk Tier"].isin(tier_filter)]
+if search_q.strip():
+    q = search_q.strip().lower()
+    mask = filtered_calling.apply(lambda r: q in " ".join(str(v).lower() for v in r.values if not is_blank(v)), axis=1)
+    filtered_calling = filtered_calling[mask]
+
+if not include_deferred_nps and deferred_nps_cols:
+    visible_calling = filtered_calling.drop(columns=deferred_nps_cols, errors="ignore")
+else:
+    visible_calling = filtered_calling
+
+# -----------------------------------------------------------------------------
+# Top KPI Cards
+# -----------------------------------------------------------------------------
+high_cnt = int((calling_df["Risk Tier"] == "High").sum()) if "Risk Tier" in calling_df.columns else 0
+mod_cnt = int((calling_df["Risk Tier"] == "Moderate").sum()) if "Risk Tier" in calling_df.columns else 0
+low_cnt = int((calling_df["Risk Tier"] == "Low").sum()) if "Risk Tier" in calling_df.columns else 0
+esc_cnt = int(len(esc_wa_df) + len(esc_mail_df))
+lcm_total = int((calling_df["Assigned Role"] == "LCM").sum()) if "Assigned Role" in calling_df.columns else 0
+hc_total = int((calling_df["Assigned Role"] == "HC").sum()) if "Assigned Role" in calling_df.columns else 0
+
+k1, k2, k3, k4, k5, k6 = st.columns(6)
+kpis = [
+    (k1, "Calling List", f"{len(calling_df)}", f"LCM: {lcm_total} | HC: {hc_total}"),
+    (k2, "Renewed", f"{len(renewed_df)}", "Current renewal status"),
+    (k3, "High Risk", f"{high_cnt}", "Priority score ≥ 65"),
+    (k4, "Moderate Risk", f"{mod_cnt}", "Priority score 35–64.9"),
+    (k5, "Low Risk", f"{low_cnt}", "Priority score < 35"),
+    (k6, "Escalations", f"{esc_cnt}", f"WA: {len(esc_wa_df)} | Mail: {len(esc_mail_df)}"),
+]
+for col_box, lbl, val, sub in kpis:
+    with col_box:
+        st.markdown(
+            f'<div class="kpi-card"><div class="kpi-label">{lbl}</div><div class="kpi-value">{val}</div><div class="kpi-sub">{sub}</div></div>',
+            unsafe_allow_html=True,
         )
-        catch_pct = (caught_renewed / total_actual_renewed * 100) if total_actual_renewed > 0 else 0.0
-        miss_pct = (missed_renewed / total_actual_renewed * 100) if total_actual_renewed > 0 else 0.0
 
-        def level_stats(df_sub):
-            total_pred = len(df_sub)
-            pred_ren = int(df_sub["Predicted Outcome"].eq("RENEWED").sum()) if total_pred > 0 else 0
-            pred_not_ren = int(df_sub["Predicted Outcome"].eq("NOT RENEWED").sum()) if total_pred > 0 else 0
-            pred_nr_act_r = int(
-                df_sub["Predicted Outcome"].eq("NOT RENEWED").mul(df_sub["Actual Outcome"].eq("RENEWED")).sum()
-            ) if total_pred > 0 else 0
-            act_ren = int(df_sub["Actual Outcome"].eq("RENEWED").sum()) if total_pred > 0 else 0
-            act_not_ren = int(df_sub["Actual Outcome"].eq("NOT RENEWED").sum()) if total_pred > 0 else 0
-            share_of_renewers_pct = (act_ren / total_actual_renewed * 100) if total_actual_renewed > 0 else 0.0
-            level_ren_pct = (act_ren / total_pred * 100) if total_pred > 0 else 0.0
-            return total_pred, pred_ren, pred_not_ren, pred_nr_act_r, act_ren, act_not_ren, share_of_renewers_pct, level_ren_pct
-
-        h_tot, h_pr, h_pnr, h_pnr_ar, h_ren, h_not, h_share, h_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("HIGH")])
-        m_tot, m_pr, m_pnr, m_pnr_ar, m_ren, m_not, m_share, m_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("MODERATE")])
-        l_tot, l_pr, l_pnr, l_pnr_ar, l_ren, l_not, l_share, l_pct = level_stats(pa_month_df[pa_month_df["Predicted Probability"].eq("LOW")])
-
-        s0, s1, s2, s3, s4 = st.columns(5)
-        s0.metric("Actually Renewed", total_actual_renewed, delta=f"out of {len(pa_month_df)} records")
-        s1.metric("Caught Renewed %", f"{catch_pct:.1f}%", delta=f"{caught_renewed} / {total_actual_renewed} caught")
-        s2.metric("Missed Renewed %", f"{miss_pct:.1f}%", delta=f"{missed_renewed} / {total_actual_renewed} not caught")
-        s3.metric("High → Renewed", f"{h_ren} / {h_tot}", delta=f"{h_share:.1f}% of renewed")
-        s4.metric("Medium (>60%) → Renewed", f"{m_ren} / {m_tot}", delta=f"{m_share:.1f}% of renewed")
-
-        summary_rows = [
-            {
-                f"{mode_tag} Level": "HIGH (≥75%)",
-                "Total Predicted": h_tot,
-                "Pred Renewed": h_pr,
-                "Pred Not Renewed": h_pnr,
-                "Pred Not Renewed → Actually Renewed": h_pnr_ar,
-                "Actually Renewed": h_ren,
-                "Actual Not Renewed": h_not,
-                "% of All Renewers": round(h_share, 1),
-                "Level Renewal %": round(h_pct, 1),
-            },
-            {
-                f"{mode_tag} Level": "MEDIUM / MODERATE (>60% to <75%)",
-                "Total Predicted": m_tot,
-                "Pred Renewed": m_pr,
-                "Pred Not Renewed": m_pnr,
-                "Pred Not Renewed → Actually Renewed": m_pnr_ar,
-                "Actually Renewed": m_ren,
-                "Actual Not Renewed": m_not,
-                "% of All Renewers": round(m_share, 1),
-                "Level Renewal %": round(m_pct, 1),
-            },
-            {
-                f"{mode_tag} Level": "LOW (≤60%)",
-                "Total Predicted": l_tot,
-                "Pred Renewed": l_pr,
-                "Pred Not Renewed": l_pnr,
-                "Pred Not Renewed → Actually Renewed": l_pnr_ar,
-                "Actually Renewed": l_ren,
-                "Actual Not Renewed": l_not,
-                "% of All Renewers": round(l_share, 1),
-                "Level Renewal %": round(l_pct, 1),
-            },
-        ]
-        st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
-
-        pa_view = pa_month_df.copy()
-        if selected_level != "All":
-            pa_view = pa_view[pa_view["Predicted Probability"].eq(selected_level)]
-        if selected_res != "All":
-            pa_view = pa_view[pa_view["Prediction Result"].eq(selected_res)]
-
-        pa_cols = [
-            c for c in [
-                "Month", "Month Source", "Identifier", "Patient Name",
-                "Manual Score", "Logistic Score", "Predicted Score",
-                "Predicted Probability", "Predicted Outcome", "Actual Outcome", "Prediction Result"
-            ] if c in pa_view.columns
-        ]
-        st.dataframe(pa_view[pa_cols], use_container_width=True, hide_index=True)
-
-with t6:
-    st.subheader("📊 Component Scores")
-    comp_cols = ["Identifier", "Patient Name"] + [f"{f} Component Score" for f in FACTORS] + [
-        "Manual Base Score Before Penalty", "Call Gap Penalty", "Device Penalty",
-        "Manual Renewal Score", "Logistic Model Score", "Combined Renewal Score", "Final Renewal Score"
+# -----------------------------------------------------------------------------
+# Main Tabs
+# -----------------------------------------------------------------------------
+st.markdown("")
+tab1, tab2, tab3, tab4, tab5 = st.tabs(
+    [
+        "📞 Calling List (50/50)",
+        "👤 Patient Drill-down",
+        "✅ Renewed & Reasons",
+        "📈 Prediction vs Actual",
+        "✉️ Email Report",
     ]
-    available_cols = [c for c in comp_cols if c in call_list.columns]
-    st.dataframe(call_list[available_cols], use_container_width=True, hide_index=True)
+)
 
-with t7:
-    st.subheader("✉️ Send Report Email")
-    with st.form("report_email_form"):
-        api_key = st.text_input("SendGrid API Key", type="password", value=os.getenv("SENDGRID_API_KEY", ""))
-        sender = st.text_input("Sender", value=DEFAULT_REPORT_SENDER)
-        recipients = st.text_input("To", value=DEFAULT_REPORT_RECIPIENTS)
-        cc = st.text_input("CC", value="")
-        bcc = st.text_input("BCC", value=DEFAULT_REPORT_BCC)
-        reason_form_url = st.text_input("Reason Form URL", value=DEFAULT_REASON_FORM_URL)
-        subject = st.text_input("Subject", value=f"Lyfe Renewal Intelligence Report - {TODAY}")
-        send_btn = st.form_submit_button("Send Email")
+with tab1:
+    st.markdown(f'<div class="section-title">Calling List ({len(visible_calling)} rows)</div>', unsafe_allow_html=True)
+    display_cols = [c for c in visible_calling.columns if c != "_manual_score"]
+    st.dataframe(visible_calling[display_cols], use_container_width=True, height=440)
 
-    if send_btn:
-        to_list = parse_email_list(recipients)
-        cc_list = parse_email_list(cc)
-        bcc_list = parse_email_list(bcc)
-        renewed_cnt = int(is_renewed.sum())
-        if not api_key.strip():
-            st.error("SendGrid API key missing.")
-        elif not is_valid_email(sender):
-            st.error("Invalid sender email.")
-        elif not to_list:
-            st.error("Invalid recipient email.")
+    xlsx_bytes = build_report_excel(calling_df, renewed_df, current_df)
+    st.download_button(
+        label="⬇️ Download Full Renewal Workbook (.xlsx)",
+        data=xlsx_bytes,
+        file_name=f"Lyfe_Renewal_Report_{today_str}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+with tab2:
+    st.markdown('<div class="section-title">🚨 Escalation Filter</div>', unsafe_allow_html=True)
+    esc_filter = st.radio(
+        "Escalation Filter",
+        ["All Patients", "Escalation Patients", "No Escalation Patients"],
+        horizontal=True,
+        label_visibility="collapsed",
+    )
+
+    esc_ids = set()
+    for _df_esc in (esc_wa_df, esc_mail_df):
+        if _df_esc is not None and not _df_esc.empty:
+            _eid_col = find_col(_df_esc, ["Patient ID", "Client ID", "Member ID", "ID"])
+            if _eid_col:
+                esc_ids.update(_df_esc[_eid_col].dropna().astype(str).str.strip().tolist())
+
+    id_col_call = find_col(calling_df, ["Patient ID", "Client ID", "Member ID", "ID"])
+    name_col_call = find_col(calling_df, ["Patient Name", "Name", "Client Name"])
+
+    drill_pool = calling_df.copy()
+    if id_col_call and esc_ids:
+        is_esc_series = drill_pool[id_col_call].astype(str).str.strip().isin(esc_ids)
+    else:
+        is_esc_series = pd.Series(False, index=drill_pool.index)
+
+    if esc_filter == "Escalation Patients":
+        drill_pool = drill_pool[is_esc_series].copy()
+    elif esc_filter == "No Escalation Patients":
+        drill_pool = drill_pool[~is_esc_series].copy()
+
+    if drill_pool.empty:
+        st.info("No patients match the selected Escalation Filter in Calling List.")
+    else:
+        def _format_calling_patient(idx):
+            r = drill_pool.loc[idx]
+            pid_val = str(r[id_col_call]).strip() if id_col_call and not is_blank(r[id_col_call]) else str(idx)
+            pname_val = str(r[name_col_call]).strip() if name_col_call and not is_blank(r[name_col_call]) else "Patient"
+            esc_lbl = "Escalation" if bool(is_esc_series.loc[idx]) else "No Escalation"
+            past_cnt_val = int(parse_num(r.get("Past Renewal Count", 0), 0))
+            return f"{pid_val} | {pname_val} | {esc_lbl} | Past Renewals: {past_cnt_val}x"
+
+        st.markdown('<div class="section-title">Select patient</div>', unsafe_allow_html=True)
+        selected_idx = st.selectbox(
+            "Select patient",
+            options=list(drill_pool.index),
+            format_func=_format_calling_patient,
+            label_visibility="collapsed",
+        )
+        p_row = drill_pool.loc[selected_idx]
+
+        manual_score = float(parse_num(p_row.get("_manual_score", 0), 0))
+        logistic_score = float(parse_num(p_row.get("Risk Probability (%)", 0), 0))
+        final_score = float(parse_num(p_row.get("Priority Score", 0), 0))
+        tier_str = str(p_row.get("Risk Tier", "Low")).upper()
+        caller_str = str(p_row.get("Assigned Owner", "Unassigned")).strip()
+        esc_str = "Escalation" if bool(is_esc_series.loc[selected_idx]) else "No Escalation"
+        past_cnt = int(parse_num(p_row.get("Past Renewal Count", 0), 0))
+        past_dates = str(p_row.get("Past Renewal Dates", "")).strip()
+
+        m1, m2, m3, m4, m5, m6 = st.columns(6)
+        m1.metric("Manual", f"{manual_score:.1f} ({tier_str})")
+        m2.metric("Logistic", f"{logistic_score:.1f} ({tier_str})")
+        m3.metric("Final", f"{final_score:.1f} ({tier_str})")
+        m4.metric("Caller", caller_str)
+        m5.metric("Escalation", esc_str)
+        m6.metric("Past Renewals", f"{past_cnt}x")
+
+        st.markdown("### 📞 Renewal Call Talking Points")
+        if past_cnt > 0:
+            date_suffix = f" ({past_dates})" if past_dates else ""
+            st.markdown(f"**Positive Highlights:** Renewed {past_cnt}x in past{date_suffix}")
+        else:
+            st.markdown("**Positive Highlights:** Renewed 0x in past")
+
+        if past_cnt > 0 and id_col_call and not is_blank(p_row[id_col_call]) and not historical_df.empty:
+            hist_id_col = find_col(historical_df, ["Patient ID", "Client ID", "Member ID", "ID"])
+            if hist_id_col:
+                matched_hist = historical_df[
+                    historical_df[hist_id_col].astype(str).str.strip() == str(p_row[id_col_call]).strip()
+                ]
+                if not matched_hist.empty:
+                    st.caption(f"Past Renewal History ({past_cnt}x)")
+                    st.dataframe(matched_hist, use_container_width=True, height=180)
+
+with tab3:
+    st.markdown('<div class="section-title">Renewed Patients</div>', unsafe_allow_html=True)
+    st.dataframe(renewed_df.drop(columns=["_manual_score"], errors="ignore"), use_container_width=True, height=240)
+
+    c_r1, c_r2 = st.columns(2)
+    with c_r1:
+        st.markdown('<div class="section-title">Non-Renewal Reasons</div>', unsafe_allow_html=True)
+        if not reasons_df.empty:
+            st.dataframe(reasons_df, use_container_width=True, height=240)
+        else:
+            st.caption("No Reasons sheet found in uploaded workbook.")
+    with c_r2:
+        st.markdown('<div class="section-title">Escalations (WhatsApp & Mail)</div>', unsafe_allow_html=True)
+        esc_combined = pd.concat(
+            [
+                esc_wa_df.assign(_Channel="WhatsApp") if not esc_wa_df.empty else pd.DataFrame(),
+                esc_mail_df.assign(_Channel="Email") if not esc_mail_df.empty else pd.DataFrame(),
+            ],
+            ignore_index=True,
+        )
+        if not esc_combined.empty:
+            st.dataframe(esc_combined, use_container_width=True, height=240)
+        else:
+            st.caption("No escalation records found in uploaded workbook.")
+
+with tab4:
+    st.markdown('<div class="section-title">Risk Tier Summary</div>', unsafe_allow_html=True)
+    tier_summary = (
+        calling_df.groupby("Risk Tier", dropna=False)
+        .agg(
+            Patients=("Priority Score", "count"),
+            Avg_Priority_Score=("Priority Score", "mean"),
+            Avg_Logistic_Prob=("Risk Probability (%)", "mean"),
+        )
+        .round(2)
+        .reset_index()
+    )
+    st.dataframe(tier_summary, use_container_width=True)
+
+    if not historical_df.empty:
+        st.markdown('<div class="section-title">Historical Renewed Records</div>', unsafe_allow_html=True)
+        st.dataframe(historical_df.head(300), use_container_width=True, height=260)
+
+with tab5:
+    st.markdown('<div class="section-title">Send Daily Renewal Intelligence Report</div>', unsafe_allow_html=True)
+    default_subject = f"Lyfe Renewal Intelligence Report - {today_str}"
+    default_html = build_report_html(today_str, calling_df, renewed_df, high_cnt, mod_cnt, low_cnt, esc_cnt)
+    default_xlsx = build_report_excel(calling_df, renewed_df, current_df)
+
+    m1, m2 = st.columns(2)
+    with m1:
+        smtp_host = st.text_input("SMTP Host", value=get_secret_value("SMTP_HOST", "smtp.gmail.com"))
+        smtp_port = st.text_input("SMTP Port", value=get_secret_value("SMTP_PORT", "587"))
+        smtp_user = st.text_input("SMTP Username", value=get_secret_value("SMTP_USER", ""))
+        smtp_pass = st.text_input("SMTP App Password", value=get_secret_value("SMTP_PASS", ""), type="password")
+    with m2:
+        sender_email = st.text_input("From Email", value=get_secret_value("SENDER_EMAIL", smtp_user))
+        to_raw = st.text_input("To Emails (comma separated)", value=get_secret_value("OPS_TO_EMAILS", ""))
+        cc_raw = st.text_input("CC Emails (comma separated)", value=get_secret_value("OPS_CC_EMAILS", ""))
+        bcc_raw = st.text_input("BCC Emails (comma separated)", value=get_secret_value("OPS_BCC_EMAILS", ""))
+
+    subject_line = st.text_input("Subject", value=default_subject)
+
+    if st.button("Send Report Email", type="primary"):
+        to_list = [e.strip() for e in to_raw.split(",") if e.strip()]
+        cc_list = [e.strip() for e in cc_raw.split(",") if e.strip()]
+        bcc_list = [e.strip() for e in bcc_raw.split(",") if e.strip()]
+
+        if not (smtp_host and smtp_user and smtp_pass and sender_email and to_list):
+            st.error("Please fill SMTP Host, Username, App Password, From Email, and at least one To Email.")
         else:
             try:
-                xl_data = renewal_report_excel(call_list, current_renewed_df, pending)
-                html_txt = build_report_html(call_df=call_list, pending_df=pending, renewed_count=renewed_cnt, reason_form_url=reason_form_url)
-                msg = create_report_email(
-                    sender=sender.strip(),
-                    recipients=to_list,
+                send_report_email(
+                    smtp_host=smtp_host.strip(),
+                    smtp_port=smtp_port.strip(),
+                    username=smtp_user.strip(),
+                    password=smtp_pass.strip(),
+                    sender=sender_email.strip(),
+                    to_list=to_list,
                     cc_list=cc_list,
                     bcc_list=bcc_list,
-                    subject=subject.strip(),
-                    html_body=html_txt,
-                    attachment_bytes=xl_data,
-                    attachment_name=f"Lyfe_Renewal_Report_{TODAY}.xlsx",
+                    subject=subject_line.strip(),
+                    html_body=default_html,
+                    attachment_bytes=default_xlsx,
+                    attachment_name=f"Lyfe_Renewal_Report_{today_str}.xlsx",
                 )
-                all_to = list(dict.fromkeys(to_list + cc_list + bcc_list))
-                with connect_sendgrid(api_key) as srv:
-                    srv.sendmail(sender.strip(), all_to, msg.as_string())
-                st.success(f"Email sent to {', '.join(to_list)}")
+                st.success(f"Report sent with subject: `{subject_line.strip()}`")
             except Exception as ex:
-                st.error(f"Error sending email: {ex}")
+                st.error(f"Email failed: {ex}")
