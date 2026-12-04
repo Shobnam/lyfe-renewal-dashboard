@@ -375,8 +375,41 @@ def assign_callers_50_50(df):
     return pd.Series(callers, index=df.index), pd.Series(roles, index=df.index)
 
 
+def build_past_renewal_maps(hist_df):
+    counts_map = {}
+    dates_map = {}
+    if hist_df is None or hist_df.empty or "Identifier" not in hist_df.columns:
+        return counts_map, dates_map
+
+    h = hist_df.copy()
+    h["_Key"] = normalize_identifier(h["Identifier"])
+    h = h[h["_Key"].ne("")]
+    if h.empty:
+        return counts_map, dates_map
+
+    counts_map = h.groupby("_Key").size().to_dict()
+
+    date_col = next(
+        (c for c in ["Actual Renewal Date", "Renewal Invoice Date", "Subscription End Date", "Next Plan Start Date"] if c in h.columns),
+        None,
+    )
+    if date_col:
+        h["_dt"] = pd.to_datetime(h[date_col], errors="coerce")
+        h_valid = h.dropna(subset=["_dt"]).sort_values("_dt")
+        for k, grp in h_valid.groupby("_Key"):
+            dts = grp["_dt"].dt.strftime("%d-%b-%Y").unique().tolist()
+            dates_map[k] = ", ".join(dts)
+
+    return counts_map, dates_map
+
+
 def positive_highlights(row):
     parts = []
+    past_cnt = int(round(num(row, "Past Renewals Count", 0)))
+    past_dts = str(row.get("Past Renewal Dates", "") or "").strip()
+    if past_cnt > 0:
+        parts.append(f"Past renewals: {past_cnt}x" + (f" ({past_dts})" if past_dts else ""))
+
     for label, completed_col, scheduled_col, minimum in [
         ("LCM", "LCM Calls Completed", "LCM Calls Scheduled", 2),
         ("HC", "HC Calls Completed", "HC Calls Scheduled", 2),
@@ -781,6 +814,7 @@ for df in [current, history]:
 
 escalations = pd.concat([prepare_escalation(whats, "WhatsApp"), prepare_escalation(mail, "Mail")], ignore_index=True)
 reasons = prepare_reason_data(reason)
+past_counts_map, past_dates_map = build_past_renewal_maps(history)
 cc, devices, vitals = build_components(current)
 hc, h_devices, h_vitals = build_components(history, True)
 
@@ -841,10 +875,12 @@ scored["Final Renewal Possibility"] = possibility(active_score)
 assigned_callers, assigned_roles = assign_callers_50_50(scored)
 scored["Caller"] = assigned_callers
 scored["Caller Role"] = assigned_roles
+scored["_Patient_Key"] = normalize_identifier(scored.get("Identifier", pd.Series("", index=scored.index)))
+scored["Past Renewals Count"] = scored["_Patient_Key"].map(lambda k: int(past_counts_map.get(k, 0))).astype(int)
+scored["Past Renewal Dates"] = scored["_Patient_Key"].map(lambda k: str(past_dates_map.get(k, "") or "")).astype(str)
 scored["Positive Highlights"] = scored.apply(positive_highlights, axis=1)
 scored["Risk Factors"] = scored.apply(risk_factors, axis=1)
 scored["Suggested Renewal Pitch"] = scored.apply(suggested_pitch, axis=1)
-scored["_Patient_Key"] = normalize_identifier(scored.get("Identifier", pd.Series("", index=scored.index)))
 scored = scored.merge(reasons, on="_Patient_Key", how="left")
 scored["Reason"] = scored["Reason"].fillna("").astype(str).str.strip()
 
@@ -955,16 +991,20 @@ with t3:
     if d.empty:
         st.info("No patient found")
     else:
-        choices = d.apply(lambda r: f"{r.get('Identifier','')} | {r.get('Patient Name','')} | {r.get('Escalation Status','')}", axis=1).tolist()
+        choices = d.apply(
+            lambda r: f"{r.get('Identifier','')} | {r.get('Patient Name','')} | {r.get('Escalation Status','')} | Past Renewals: {int(round(num(r, 'Past Renewals Count', 0)))}x",
+            axis=1,
+        ).tolist()
         choice = st.selectbox("Select patient", choices)
         row = d.iloc[choices.index(choice)]
 
-        a, b, c, e, f = st.columns(5)
+        a, b, c, e, f, g = st.columns(6)
         a.metric("Manual", f"{num(row, 'Manual Renewal Score', 0):.1f} ({row.get('Manual Possibility', '')})")
         b.metric("Logistic", f"{num(row, 'Logistic Model Score', 0):.1f} ({row.get('Logistic Possibility', '')})")
         c.metric("Final", f"{num(row, 'Final Renewal Score', 0):.1f} ({row.get('Final Renewal Possibility', '')})")
         e.metric("Caller", row.get("Caller", ""))
         f.metric("Escalation", row.get("Escalation Status"))
+        g.metric("Past Renewals", f"{int(round(num(row, 'Past Renewals Count', 0)))}x")
 
         st.markdown("### 📞 Renewal Call Talking Points")
         st.markdown(f"**Positive Highlights:** {row.get('Positive Highlights','')}")
@@ -996,6 +1036,7 @@ with t3:
         detail_sections = {
             "📅 Plan & Renewal": [
                 "Source", "Email", "Caller", "Caller Role", "HC Name", "LCM Name",
+                "Past Renewals Count", "Past Renewal Dates",
                 "Current Plan Name", "Current Plan Duration",
                 "Subscription Start Date", "Subscription End Date", "Days Remaining",
                 "Days to / Since Plan Expiry", "Renewal Status", "Actual Renewal Date",
@@ -1071,7 +1112,7 @@ with t3:
         if p_key and not history.empty and "Identifier" in history.columns:
             p_hist = history[normalize_identifier(history["Identifier"]).eq(p_key)]
             if not p_hist.empty:
-                st.markdown(f"### 🕒 Past Renewal History ({HISTORY_SHEET})")
+                st.markdown(f"### 🕒 Past Renewal History ({HISTORY_SHEET}) — {len(p_hist)}x")
                 st.dataframe(p_hist, use_container_width=True, hide_index=True)
 
 with t4:
