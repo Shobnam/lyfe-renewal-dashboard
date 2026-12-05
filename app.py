@@ -516,29 +516,90 @@ def assign_callers_50_50(df):
     return pd.Series(callers, index=df.index), pd.Series(roles, index=df.index)
 
 
+def _parse_excel_dates_series(raw_d):
+    dt_series = pd.to_datetime(raw_d, errors="coerce")
+    num_mask = pd.to_numeric(raw_d, errors="coerce").notna() & raw_d.astype(str).str.strip().str.match(r"^\d+(?:\.0)?$")
+    if num_mask.any():
+        excel_d = pd.to_datetime(
+            pd.to_numeric(raw_d[num_mask], errors="coerce"),
+            unit="D",
+            origin="1899-12-30",
+            errors="coerce",
+        )
+        dt_series.loc[num_mask] = excel_d
+    return dt_series
+
+
 def build_past_renewal_maps(hist_df):
     counts_map = {}
     dates_map = {}
-    if hist_df is None or hist_df.empty or "Identifier" not in hist_df.columns:
+    if hist_df is None or hist_df.empty:
         return counts_map, dates_map
 
     h = hist_df.copy()
-    h["_Key"] = normalize_identifier(h["Identifier"])
-    h = h[h["_Key"].ne("")]
+    h.columns = h.columns.astype(str).str.strip()
+    h = h.loc[:, ~h.columns.duplicated()].copy()
+
+    id_col = next(
+        (c for c in ["Identifier", "Patient ID", "Patient Id", "PatientIdentifier"] if c in h.columns),
+        None,
+    )
+    if not id_col:
+        return counts_map, dates_map
+
+    h["_Key"] = normalize_identifier(h[id_col])
+    h = h[h["_Key"].ne("")].copy()
     if h.empty:
         return counts_map, dates_map
 
-    counts_map = h.groupby("_Key").size().to_dict()
-
-    date_col = next(
-        (c for c in ["Actual Renewal Date", "Renewal Invoice Date", "Subscription End Date", "Next Plan Start Date"] if c in h.columns),
+    # Strictly keep rows that represent an actual renewal (not "NOT RENEWED")
+    confirmed_renewed = pd.Series(True, index=h.index)
+    status_col = next(
+        (c for c in ["Renewal Status", "Renewal Outcome Label", "Status"] if c in h.columns),
         None,
     )
-    if date_col:
-        h["_dt"] = pd.to_datetime(h[date_col], errors="coerce")
-        h_valid = h.dropna(subset=["_dt"]).sort_values("_dt")
-        for k, grp in h_valid.groupby("_Key"):
-            dts = grp["_dt"].dt.strftime("%d-%b-%Y").unique().tolist()
+    if status_col:
+        st_upper = h[status_col].astype(str).str.strip().str.upper()
+        confirmed_renewed = confirmed_renewed & st_upper.isin(["RENEWED", "RENEWAL DONE", "COMPLETED"])
+
+    if "Renewal Outcome" in h.columns:
+        num_out = pd.to_numeric(h["Renewal Outcome"], errors="coerce")
+        # If Renewal Outcome column is present, require 1 (or non-0 when status isn't explicitly RENEWED)
+        if status_col:
+            confirmed_renewed = confirmed_renewed & (num_out.eq(1) | num_out.isna())
+        else:
+            confirmed_renewed = confirmed_renewed & num_out.eq(1)
+
+    renewal_date_cols = [
+        c for c in ["Actual Renewal Date", "Renewal Invoice Date", "Next Plan Start Date"] if c in h.columns
+    ]
+    parsed_renewal_dt = pd.Series(pd.NaT, index=h.index, dtype="datetime64[ns]")
+    for dc in renewal_date_cols:
+        parsed_renewal_dt = parsed_renewal_dt.fillna(_parse_excel_dates_series(h[dc]))
+
+    # If neither status_col nor Renewal Outcome exists, require a valid renewal date
+    if not status_col and "Renewal Outcome" not in h.columns:
+        confirmed_renewed = confirmed_renewed & parsed_renewal_dt.notna()
+
+    h = h[confirmed_renewed].copy()
+    if h.empty:
+        return counts_map, dates_map
+
+    h["_dt"] = parsed_renewal_dt.loc[h.index]
+    h["_dt_key"] = h["_dt"].dt.strftime("%Y-%m-%d").fillna("")
+
+    # Deduplicate same patient + same renewal date (or same row if date missing)
+    has_dt = h["_dt_key"].ne("")
+    h_with_dt = h[has_dt].drop_duplicates(subset=["_Key", "_dt_key"], keep="last")
+    h_no_dt = h[~has_dt]
+    h_final = pd.concat([h_with_dt, h_no_dt], ignore_index=True)
+
+    counts_map = h_final.groupby("_Key").size().to_dict()
+
+    h_valid = h_final.dropna(subset=["_dt"]).sort_values("_dt")
+    for k, grp in h_valid.groupby("_Key"):
+        dts = grp["_dt"].dt.strftime("%d-%b-%Y").unique().tolist()
+        if dts:
             dates_map[k] = ", ".join(dts)
 
     return counts_map, dates_map
