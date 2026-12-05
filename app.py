@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import io
 import json
@@ -12,11 +13,12 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+import requests
 import streamlit as st
 
 st.set_page_config(page_title="Lyfe Renewal Intelligence", page_icon="🩺", layout="wide")
 st.title("🩺 Lyfe Renewal Intelligence")
-st.caption("Daily Excel upload (1-day same-day cache) → Fixed manual score + Logistic Regression → Final renewal call list")
+st.caption("GitHub persistent latest Excel storage → Fixed manual score + Logistic Regression → Final renewal call list")
 
 CURRENT_SHEET = "Current_Renewal_Patients"
 HISTORY_SHEET = "Historical_Renewed_2026"
@@ -56,11 +58,18 @@ DATE_COLUMNS = [
     "Initial HbA1c Date", "Current HbA1c Date", "Latest NPS Date"
 ]
 
-# ---------------- 1-Day Storage Helpers (Same Calendar Day Only) ----------------
+# ---------------- GitHub + Local Cache Helpers ----------------
 
-DAILY_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".daily_cache")
-DAILY_XLSX_PATH = os.path.join(DAILY_CACHE_DIR, "latest_patients_data.xlsx")
-DAILY_META_PATH = os.path.join(DAILY_CACHE_DIR, "latest_patients_data_meta.json")
+LOCAL_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".github_cache")
+LOCAL_XLSX_PATH = os.path.join(LOCAL_CACHE_DIR, "latest_patients_data.xlsx")
+LOCAL_META_PATH = os.path.join(LOCAL_CACHE_DIR, "latest_patients_data_meta.json")
+
+
+def now_ist_str():
+    try:
+        return datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d %H:%M:%S IST")
+    except Exception:
+        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def today_iso_date():
@@ -70,76 +79,178 @@ def today_iso_date():
         return date.today().isoformat()
 
 
-def _cleanup_expired_day(active_day):
-    ss_date = st.session_state.get("uploaded_excel_date")
-    if ss_date and str(ss_date) != active_day:
-        st.session_state.uploaded_excel_bytes = None
-        st.session_state.uploaded_excel_name = None
-        st.session_state.uploaded_excel_date = None
+def get_cfg(key, default=""):
+    try:
+        if hasattr(st, "secrets") and key in st.secrets:
+            val = st.secrets[key]
+            if val is not None and str(val).strip():
+                return str(val).strip()
+    except Exception:
+        pass
+    env_val = os.getenv(key, default)
+    return str(env_val or "").strip()
 
-    if os.path.exists(DAILY_META_PATH):
+
+def _github_config():
+    token = get_cfg("GITHUB_TOKEN", "")
+    repo = get_cfg("GITHUB_REPO", "")
+    branch = get_cfg("GITHUB_BRANCH", "main") or "main"
+    file_path = (get_cfg("GITHUB_FILE_PATH", "latest_patients_data.xlsx") or "latest_patients_data.xlsx").lstrip("/")
+    meta_path = (
+        get_cfg("GITHUB_META_PATH", "")
+        or (f"{os.path.dirname(file_path)}/latest_patients_data_meta.json".lstrip("/") if "/" in file_path else "latest_patients_data_meta.json")
+    )
+    return token, repo, branch, file_path, meta_path
+
+
+def _gh_headers(token):
+    return {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+def _gh_get_file(token, repo, path, branch):
+    url = f"https://api.github.com/repos/{repo}/contents/{path}"
+    resp = requests.get(url, headers=_gh_headers(token), params={"ref": branch}, timeout=30)
+    if resp.status_code == 404:
+        return None, None
+    resp.raise_for_status()
+    data = resp.json()
+    sha = data.get("sha")
+    content_b64 = data.get("content", "")
+    if not content_b64:
+        return None, sha
+    raw_bytes = base64.b64decode(content_b64)
+    return raw_bytes, sha
+
+
+def _gh_put_file(token, repo, path, branch, raw_bytes, message, sha=None):
+    url = f"https://api.github.com/repos/{repo}/contents/{path}"
+    payload = {
+        "message": message,
+        "content": base64.b64encode(raw_bytes).decode("ascii"),
+        "branch": branch,
+    }
+    if sha:
+        payload["sha"] = sha
+    resp = requests.put(url, headers=_gh_headers(token), json=payload, timeout=45)
+    resp.raise_for_status()
+    res_json = resp.json()
+    return (res_json.get("content") or {}).get("sha")
+
+
+def _save_local_cache(file_bytes, meta):
+    try:
+        os.makedirs(LOCAL_CACHE_DIR, exist_ok=True)
+        with open(LOCAL_XLSX_PATH, "wb") as f:
+            f.write(file_bytes)
+        with open(LOCAL_META_PATH, "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2)
+    except Exception:
+        pass
+
+
+def _load_local_cache():
+    if os.path.exists(LOCAL_XLSX_PATH) and os.path.exists(LOCAL_META_PATH):
         try:
-            with open(DAILY_META_PATH, "r", encoding="utf-8") as f:
-                disk_meta = json.load(f)
-            if str(disk_meta.get("upload_date") or "") != active_day:
-                for p in (DAILY_XLSX_PATH, DAILY_META_PATH):
-                    if os.path.exists(p):
-                        os.remove(p)
+            with open(LOCAL_META_PATH, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            with open(LOCAL_XLSX_PATH, "rb") as f:
+                raw = f.read()
+            return raw, meta
         except Exception:
             pass
+    return None, None
 
 
-def save_daily_excel(file_bytes, original_name, active_day):
-    _cleanup_expired_day(active_day)
-    os.makedirs(DAILY_CACHE_DIR, exist_ok=True)
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+def save_latest_excel_to_github(file_bytes, original_name):
+    token, repo, branch, file_path, meta_path = _github_config()
+    if not token or not repo:
+        raise RuntimeError("Missing GITHUB_TOKEN or GITHUB_REPO in Streamlit Secrets.")
+
+    ts = now_ist_str()
     meta = {
         "original_name": original_name,
-        "upload_date": active_day,
-        "uploaded_at": ts,
+        "repo": repo,
+        "branch": branch,
+        "file_path": file_path,
+        "updated_at": ts,
+        "size_kb": round(len(file_bytes) / 1024, 1),
         "sha256": hashlib.sha256(file_bytes).hexdigest(),
     }
-    with open(DAILY_XLSX_PATH, "wb") as f:
-        f.write(file_bytes)
-    with open(DAILY_META_PATH, "w", encoding="utf-8") as f:
-        json.dump(meta, f, indent=2)
+
+    _, existing_file_sha = _gh_get_file(token, repo, file_path, branch)
+    _gh_put_file(
+        token=token,
+        repo=repo,
+        path=file_path,
+        branch=branch,
+        raw_bytes=file_bytes,
+        message=f"Update latest patients data ({original_name}) at {ts}",
+        sha=existing_file_sha,
+    )
+
+    _, existing_meta_sha = _gh_get_file(token, repo, meta_path, branch)
+    meta_bytes = json.dumps(meta, indent=2).encode("utf-8")
+    _gh_put_file(
+        token=token,
+        repo=repo,
+        path=meta_path,
+        branch=branch,
+        raw_bytes=meta_bytes,
+        message=f"Update metadata for {original_name}",
+        sha=existing_meta_sha,
+    )
+
+    meta["source"] = "Uploaded & Synced to GitHub"
+    _save_local_cache(file_bytes, meta)
     return meta
 
 
-def load_daily_excel(active_day):
-    _cleanup_expired_day(active_day)
+def load_latest_excel_from_github():
+    token, repo, branch, file_path, meta_path = _github_config()
+    if not token or not repo:
+        local_bytes, local_meta = _load_local_cache()
+        if local_bytes:
+            local_meta = dict(local_meta or {})
+            local_meta["source"] = "Local Cache"
+            return local_bytes, local_meta, None
+        return None, None, "GITHUB_TOKEN or GITHUB_REPO is not configured in Streamlit Secrets."
 
-    ss_bytes = st.session_state.get("uploaded_excel_bytes")
-    ss_name = st.session_state.get("uploaded_excel_name")
-    ss_date = st.session_state.get("uploaded_excel_date")
-    if ss_bytes and str(ss_date) == active_day:
-        return ss_bytes, ss_name or "uploaded_patients_data.xlsx", active_day
+    try:
+        file_bytes, _ = _gh_get_file(token, repo, file_path, branch)
+        if not file_bytes:
+            return None, None, None
 
-    if os.path.exists(DAILY_XLSX_PATH) and os.path.exists(DAILY_META_PATH):
-        try:
-            with open(DAILY_META_PATH, "r", encoding="utf-8") as f:
-                disk_meta = json.load(f)
-            if str(disk_meta.get("upload_date") or "") == active_day:
-                with open(DAILY_XLSX_PATH, "rb") as f:
-                    disk_bytes = f.read()
-                file_name = disk_meta.get("original_name") or "uploaded_patients_data.xlsx"
-                return disk_bytes, file_name, active_day
-        except Exception:
-            pass
-
-    return None, None, None
-
-
-def delete_daily_excel():
-    st.session_state.uploaded_excel_bytes = None
-    st.session_state.uploaded_excel_name = None
-    st.session_state.uploaded_excel_date = None
-    for p in (DAILY_XLSX_PATH, DAILY_META_PATH):
-        if os.path.exists(p):
+        meta_bytes, _ = _gh_get_file(token, repo, meta_path, branch)
+        meta = {}
+        if meta_bytes:
             try:
-                os.remove(p)
+                meta = json.loads(meta_bytes.decode("utf-8"))
             except Exception:
-                pass
+                meta = {}
+
+        if not meta.get("original_name"):
+            meta["original_name"] = os.path.basename(file_path)
+        if not meta.get("updated_at"):
+            meta["updated_at"] = "From GitHub"
+        if not meta.get("size_kb"):
+            meta["size_kb"] = round(len(file_bytes) / 1024, 1)
+        meta["repo"] = repo
+        meta["file_path"] = file_path
+        meta["source"] = "GitHub (Persistent)"
+
+        _save_local_cache(file_bytes, meta)
+        return file_bytes, meta, None
+    except Exception as ex:
+        local_bytes, local_meta = _load_local_cache()
+        if local_bytes:
+            local_meta = dict(local_meta or {})
+            local_meta["source"] = "Local Cache (GitHub unreachable)"
+            return local_bytes, local_meta, f"GitHub sync warning: {ex}"
+        return None, None, f"GitHub load error: {ex}"
 
 
 # ---------------- Data Cleaning & Scoring ----------------
@@ -375,8 +486,41 @@ def assign_callers_50_50(df):
     return pd.Series(callers, index=df.index), pd.Series(roles, index=df.index)
 
 
+def build_past_renewal_maps(hist_df):
+    counts_map = {}
+    dates_map = {}
+    if hist_df is None or hist_df.empty or "Identifier" not in hist_df.columns:
+        return counts_map, dates_map
+
+    h = hist_df.copy()
+    h["_Key"] = normalize_identifier(h["Identifier"])
+    h = h[h["_Key"].ne("")]
+    if h.empty:
+        return counts_map, dates_map
+
+    counts_map = h.groupby("_Key").size().to_dict()
+
+    date_col = next(
+        (c for c in ["Actual Renewal Date", "Renewal Invoice Date", "Subscription End Date", "Next Plan Start Date"] if c in h.columns),
+        None,
+    )
+    if date_col:
+        h["_dt"] = pd.to_datetime(h[date_col], errors="coerce")
+        h_valid = h.dropna(subset=["_dt"]).sort_values("_dt")
+        for k, grp in h_valid.groupby("_Key"):
+            dts = grp["_dt"].dt.strftime("%d-%b-%Y").unique().tolist()
+            dates_map[k] = ", ".join(dts)
+
+    return counts_map, dates_map
+
+
 def positive_highlights(row):
     parts = []
+    past_cnt = int(round(num(row, "Past Renewals Count", 0)))
+    past_dts = str(row.get("Past Renewal Dates", "") or "").strip()
+    if past_cnt > 0:
+        parts.append(f"Past renewals: {past_cnt}x" + (f" ({past_dts})" if past_dts else ""))
+
     for label, completed_col, scheduled_col, minimum in [
         ("LCM", "LCM Calls Completed", "LCM Calls Scheduled", 2),
         ("HC", "HC Calls Completed", "HC Calls Scheduled", 2),
@@ -718,43 +862,61 @@ def create_report_email(sender, recipients, cc_list, bcc_list, subject, html_bod
 
 TODAY = today_iso_date()
 
-for k, v in {"uploaded_excel_bytes": None, "uploaded_excel_name": None, "uploaded_excel_date": None, "daily_checked": False}.items():
+for k, v in {
+    "latest_excel_bytes": None,
+    "latest_excel_meta": None,
+    "github_loaded_once": False,
+    "last_uploaded_sig": None,
+}.items():
     if k not in st.session_state:
         st.session_state[k] = v
 
-if not st.session_state.daily_checked:
-    cached_bytes, cached_name, cached_date = load_daily_excel(TODAY)
-    if cached_bytes:
-        st.session_state.uploaded_excel_bytes = cached_bytes
-        st.session_state.uploaded_excel_name = cached_name
-        st.session_state.uploaded_excel_date = cached_date
-    st.session_state.daily_checked = True
-else:
-    _cleanup_expired_day(TODAY)
+if not st.session_state.github_loaded_once:
+    gh_bytes, gh_meta, gh_warn = load_latest_excel_from_github()
+    if gh_bytes:
+        st.session_state.latest_excel_bytes = gh_bytes
+        st.session_state.latest_excel_meta = gh_meta
+    if gh_warn:
+        st.warning(gh_warn)
+    st.session_state.github_loaded_once = True
 
-if st.session_state.uploaded_excel_bytes is None:
-    up = st.file_uploader("📂 Upload today's patients_data_2026 Excel", type=["xlsx"])
-    if up is None:
-        st.info(f"Required: {CURRENT_SHEET}, {HISTORY_SHEET}. Optional: Reasons, Escalation Whatsapp, Escalation Mail")
-        st.stop()
+up = st.file_uploader("📂 Upload new patients_data Excel (auto-saves as latest on GitHub)", type=["xlsx"])
+if up is not None:
     raw = up.getvalue()
-    save_daily_excel(raw, up.name, TODAY)
-    st.session_state.uploaded_excel_bytes = raw
-    st.session_state.uploaded_excel_name = up.name
-    st.session_state.uploaded_excel_date = TODAY
-    st.session_state.daily_checked = True
+    upload_sig = f"{up.name}|{hashlib.sha256(raw).hexdigest()}"
+    if st.session_state.last_uploaded_sig != upload_sig:
+        try:
+            saved_meta = save_latest_excel_to_github(raw, up.name)
+            st.session_state.latest_excel_bytes = raw
+            st.session_state.latest_excel_meta = saved_meta
+            st.session_state.last_uploaded_sig = upload_sig
+            st.success(f"Synced latest file to GitHub: {saved_meta.get('original_name')}")
+        except Exception as ex:
+            st.session_state.latest_excel_bytes = raw
+            st.session_state.latest_excel_meta = {
+                "original_name": up.name,
+                "updated_at": now_ist_str(),
+                "size_kb": round(len(raw) / 1024, 1),
+                "source": "Session Only (GitHub sync failed)",
+            }
+            st.session_state.last_uploaded_sig = upload_sig
+            st.error(f"GitHub sync failed (using uploaded file in current session): {ex}")
+
+if st.session_state.latest_excel_bytes is None:
+    st.info(f"No latest file found yet. Upload an Excel with {CURRENT_SHEET} and {HISTORY_SHEET} to save it as the latest file.")
+    st.stop()
+
+meta_info = st.session_state.latest_excel_meta or {}
+m_col1, m_col2, m_col3, m_col4 = st.columns([3, 2, 2, 1])
+m_col1.success(f"📄 Latest File: **{meta_info.get('original_name', 'latest_patients_data.xlsx')}**")
+m_col2.info(f"🕒 Updated: {meta_info.get('updated_at', 'N/A')}")
+m_col3.caption(f"📦 Source: {meta_info.get('source', 'GitHub')} ({meta_info.get('size_kb', '')} KB)")
+if m_col4.button("🔄 Reload GitHub"):
+    st.session_state.github_loaded_once = False
     st.rerun()
-else:
-    a, b, c = st.columns([4, 2, 1])
-    a.success(f"📂 {st.session_state.uploaded_excel_name}")
-    b.info(f"Upload date: {st.session_state.uploaded_excel_date or TODAY}")
-    if c.button("🗑️ Remove"):
-        delete_daily_excel()
-        st.session_state.daily_checked = True
-        st.rerun()
 
 try:
-    xls = pd.ExcelFile(io.BytesIO(st.session_state.uploaded_excel_bytes), engine="openpyxl")
+    xls = pd.ExcelFile(io.BytesIO(st.session_state.latest_excel_bytes), engine="openpyxl")
     current = pd.read_excel(xls, CURRENT_SHEET)
     history = pd.read_excel(xls, HISTORY_SHEET)
     lookup = {x.lower().strip(): x for x in xls.sheet_names}
@@ -781,6 +943,7 @@ for df in [current, history]:
 
 escalations = pd.concat([prepare_escalation(whats, "WhatsApp"), prepare_escalation(mail, "Mail")], ignore_index=True)
 reasons = prepare_reason_data(reason)
+past_counts_map, past_dates_map = build_past_renewal_maps(history)
 cc, devices, vitals = build_components(current)
 hc, h_devices, h_vitals = build_components(history, True)
 
@@ -841,10 +1004,12 @@ scored["Final Renewal Possibility"] = possibility(active_score)
 assigned_callers, assigned_roles = assign_callers_50_50(scored)
 scored["Caller"] = assigned_callers
 scored["Caller Role"] = assigned_roles
+scored["_Patient_Key"] = normalize_identifier(scored.get("Identifier", pd.Series("", index=scored.index)))
+scored["Past Renewals Count"] = scored["_Patient_Key"].map(lambda k: int(past_counts_map.get(k, 0))).astype(int)
+scored["Past Renewal Dates"] = scored["_Patient_Key"].map(lambda k: str(past_dates_map.get(k, "") or "")).astype(str)
 scored["Positive Highlights"] = scored.apply(positive_highlights, axis=1)
 scored["Risk Factors"] = scored.apply(risk_factors, axis=1)
 scored["Suggested Renewal Pitch"] = scored.apply(suggested_pitch, axis=1)
-scored["_Patient_Key"] = normalize_identifier(scored.get("Identifier", pd.Series("", index=scored.index)))
 scored = scored.merge(reasons, on="_Patient_Key", how="left")
 scored["Reason"] = scored["Reason"].fillna("").astype(str).str.strip()
 
@@ -955,16 +1120,20 @@ with t3:
     if d.empty:
         st.info("No patient found")
     else:
-        choices = d.apply(lambda r: f"{r.get('Identifier','')} | {r.get('Patient Name','')} | {r.get('Escalation Status','')}", axis=1).tolist()
+        choices = d.apply(
+            lambda r: f"{r.get('Identifier','')} | {r.get('Patient Name','')} | {r.get('Escalation Status','')} | Past Renewals: {int(round(num(r, 'Past Renewals Count', 0)))}x",
+            axis=1,
+        ).tolist()
         choice = st.selectbox("Select patient", choices)
         row = d.iloc[choices.index(choice)]
 
-        a, b, c, e, f = st.columns(5)
+        a, b, c, e, f, g = st.columns(6)
         a.metric("Manual", f"{num(row, 'Manual Renewal Score', 0):.1f} ({row.get('Manual Possibility', '')})")
         b.metric("Logistic", f"{num(row, 'Logistic Model Score', 0):.1f} ({row.get('Logistic Possibility', '')})")
         c.metric("Final", f"{num(row, 'Final Renewal Score', 0):.1f} ({row.get('Final Renewal Possibility', '')})")
         e.metric("Caller", row.get("Caller", ""))
         f.metric("Escalation", row.get("Escalation Status"))
+        g.metric("Past Renewals", f"{int(round(num(row, 'Past Renewals Count', 0)))}x")
 
         st.markdown("### 📞 Renewal Call Talking Points")
         st.markdown(f"**Positive Highlights:** {row.get('Positive Highlights','')}")
@@ -996,6 +1165,7 @@ with t3:
         detail_sections = {
             "📅 Plan & Renewal": [
                 "Source", "Email", "Caller", "Caller Role", "HC Name", "LCM Name",
+                "Past Renewals Count", "Past Renewal Dates",
                 "Current Plan Name", "Current Plan Duration",
                 "Subscription Start Date", "Subscription End Date", "Days Remaining",
                 "Days to / Since Plan Expiry", "Renewal Status", "Actual Renewal Date",
@@ -1071,7 +1241,7 @@ with t3:
         if p_key and not history.empty and "Identifier" in history.columns:
             p_hist = history[normalize_identifier(history["Identifier"]).eq(p_key)]
             if not p_hist.empty:
-                st.markdown(f"### 🕒 Past Renewal History ({HISTORY_SHEET})")
+                st.markdown(f"### 🕒 Past Renewal History ({HISTORY_SHEET}) — {len(p_hist)}x")
                 st.dataframe(p_hist, use_container_width=True, hide_index=True)
 
 with t4:
