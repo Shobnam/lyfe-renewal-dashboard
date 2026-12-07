@@ -1115,6 +1115,47 @@ scored["Logistic Prediction"] = logistic_label(logistic)
 scored["Combined Renewal Score"] = combined.round(1)
 scored["Final Renewal Score"] = active_score.round(1)
 scored["Final Renewal Possibility"] = possibility(active_score)
+
+# Full current cohort for Prediction vs Actual. This includes renewed and not-renewed
+# patients so the denominator is the complete calling list, not only renewed history.
+prediction_actual = scored.copy().reset_index(drop=True)
+prediction_actual["Logistic Score"] = pd.to_numeric(
+    prediction_actual["Logistic Model Score"], errors="coerce"
+).fillna(0).clip(0, 100).round(1)
+prediction_actual["Predicted Score"] = prediction_actual["Logistic Score"]
+prediction_actual["Predicted Probability"] = logistic_possibility(
+    prediction_actual["Predicted Score"]
+)
+prediction_actual["Predicted Outcome"] = np.where(
+    prediction_actual["Predicted Probability"].isin(["HIGH", "MODERATE"]),
+    "RENEWED",
+    "NOT RENEWED",
+)
+
+if "Renewal Status" in prediction_actual.columns:
+    _actual_status = prediction_actual["Renewal Status"].fillna("").astype(str).str.strip().str.upper()
+else:
+    _actual_status = pd.Series("", index=prediction_actual.index)
+
+if OUTCOME_COLUMN in prediction_actual.columns:
+    _actual_numeric = pd.to_numeric(prediction_actual[OUTCOME_COLUMN], errors="coerce")
+else:
+    _actual_numeric = pd.Series(np.nan, index=prediction_actual.index)
+
+prediction_actual["Actual Outcome"] = np.where(
+    _actual_status.eq("RENEWED") | _actual_numeric.eq(1),
+    "RENEWED",
+    "NOT RENEWED",
+)
+prediction_actual["Prediction Result"] = np.where(
+    prediction_actual["Predicted Outcome"].eq(prediction_actual["Actual Outcome"]),
+    "CORRECT",
+    "MISS",
+)
+_pa_month, _pa_month_source = extract_month_year_df(prediction_actual)
+prediction_actual["Month"] = _pa_month
+prediction_actual["Month Source"] = _pa_month_source
+
 assigned_callers, assigned_roles = assign_callers_50_50(scored)
 scored["Caller"] = assigned_callers
 scored["Caller Role"] = assigned_roles
@@ -1375,11 +1416,11 @@ with t4:
     st.dataframe(coef_df, use_container_width=True, hide_index=True)
 
 with t5:
-    st.subheader("🎯 Historical Prediction vs Actual (Logistic)")
-    st.caption("LOW: <30%  |  MODERATE: 30% to <70%  |  HIGH: ≥70%")
+    st.subheader("🎯 Prediction vs Actual - Full Calling List (Logistic)")
+    st.caption("LOW: <30%  |  MODERATE: 30% to <70%  |  HIGH: ≥70%. HIGH and MODERATE are treated as predicted RENEWED; LOW is treated as predicted NOT RENEWED.")
 
     if prediction_actual.empty:
-        st.info("No historical records with known Renewal Outcome found.")
+        st.info("No calling-list records found.")
     else:
         month_dt_map = {}
         for m_str in prediction_actual["Month"].dropna().unique():
@@ -1391,7 +1432,7 @@ with t5:
                     month_dt_map[m_clean] = datetime.min
 
         available_months = sorted(month_dt_map.keys(), key=lambda x: month_dt_map[x], reverse=True)
-        default_month_idx = 1 if "Nov 2026" in available_months else 0
+        default_month_idx = 1 if "Dec 2026" in available_months else 0
 
         f_col1, f_col2, f_col3 = st.columns(3)
         selected_month = f_col1.selectbox(
@@ -1408,7 +1449,6 @@ with t5:
             ["All", "CORRECT", "MISS"],
         )
 
-        # This is the complete finalized calling cohort for the selected month.
         pa_month_df = prediction_actual.copy()
         if selected_month != "All Months":
             pa_month_df = pa_month_df[pa_month_df["Month"].eq(selected_month)]
@@ -1416,61 +1456,83 @@ with t5:
         total_calling_list = len(pa_month_df)
         total_actual_renewed = int(pa_month_df["Actual Outcome"].eq("RENEWED").sum())
         total_actual_not_renewed = int(pa_month_df["Actual Outcome"].eq("NOT RENEWED").sum())
+        total_correct = int(pa_month_df["Prediction Result"].eq("CORRECT").sum())
+        total_miss = int(pa_month_df["Prediction Result"].eq("MISS").sum())
+        overall_correct_pct = total_correct / total_calling_list * 100 if total_calling_list else 0.0
+        overall_miss_pct = total_miss / total_calling_list * 100 if total_calling_list else 0.0
 
         def bucket_stats(level):
             level_df = pa_month_df[pa_month_df["Predicted Probability"].eq(level)]
             predicted_count = len(level_df)
             actual_renewed = int(level_df["Actual Outcome"].eq("RENEWED").sum())
             actual_not_renewed = int(level_df["Actual Outcome"].eq("NOT RENEWED").sum())
-            renewal_rate = (actual_renewed / predicted_count * 100) if predicted_count else 0.0
-            share_of_call_list = (predicted_count / total_calling_list * 100) if total_calling_list else 0.0
-            return predicted_count, actual_renewed, actual_not_renewed, renewal_rate, share_of_call_list
+            renewal_pct = actual_renewed / predicted_count * 100 if predicted_count else 0.0
+            not_renewal_pct = actual_not_renewed / predicted_count * 100 if predicted_count else 0.0
 
-        h_tot, h_ren, h_not, h_rate, h_share = bucket_stats("HIGH")
-        m_tot, m_ren, m_not, m_rate, m_share = bucket_stats("MODERATE")
-        l_tot, l_ren, l_not, l_rate, l_share = bucket_stats("LOW")
+            # HIGH and MODERATE predict renewal. LOW predicts non-renewal.
+            correct_count = actual_not_renewed if level == "LOW" else actual_renewed
+            miss_count = actual_renewed if level == "LOW" else actual_not_renewed
+            correct_pct = correct_count / predicted_count * 100 if predicted_count else 0.0
+            miss_pct = miss_count / predicted_count * 100 if predicted_count else 0.0
+            calling_list_share = predicted_count / total_calling_list * 100 if total_calling_list else 0.0
+            return {
+                "predicted": predicted_count,
+                "renewed": actual_renewed,
+                "not_renewed": actual_not_renewed,
+                "renewal_pct": renewal_pct,
+                "not_renewal_pct": not_renewal_pct,
+                "correct": correct_count,
+                "miss": miss_count,
+                "correct_pct": correct_pct,
+                "miss_pct": miss_pct,
+                "share": calling_list_share,
+            }
+
+        hs = bucket_stats("HIGH")
+        ms = bucket_stats("MODERATE")
+        ls = bucket_stats("LOW")
 
         s0, s1, s2, s3, s4 = st.columns(5)
-        s0.metric("Calling List", total_calling_list, delta=f"{selected_month}")
+        s0.metric("Calling List", total_calling_list, delta=selected_month)
         s1.metric("Actually Renewed", total_actual_renewed, delta=f"out of {total_calling_list}")
-        s2.metric("HIGH → Renewed", f"{h_ren} / {h_tot}", delta=f"{h_rate:.1f}% renewed")
-        s3.metric("MODERATE → Renewed", f"{m_ren} / {m_tot}", delta=f"{m_rate:.1f}% renewed")
-        s4.metric("LOW → Renewed", f"{l_ren} / {l_tot}", delta=f"{l_rate:.1f}% renewed")
+        s2.metric("HIGH Correct %", f"{hs['correct_pct']:.1f}%", delta=f"{hs['correct']} / {hs['predicted']} correct")
+        s3.metric("MODERATE Correct %", f"{ms['correct_pct']:.1f}%", delta=f"{ms['correct']} / {ms['predicted']} correct")
+        s4.metric("LOW Correct %", f"{ls['correct_pct']:.1f}%", delta=f"{ls['correct']} / {ls['predicted']} correct")
 
-        summary_rows = [
-            {
-                "Logistic Level": "HIGH (≥70%)",
-                "Predicted Patients": h_tot,
-                "Actually Renewed": h_ren,
-                "Actually Not Renewed": h_not,
-                "Renewal Rate %": round(h_rate, 1),
-                "% of Calling List": round(h_share, 1),
-            },
-            {
-                "Logistic Level": "MODERATE (≥30% to <70%)",
-                "Predicted Patients": m_tot,
-                "Actually Renewed": m_ren,
-                "Actually Not Renewed": m_not,
-                "Renewal Rate %": round(m_rate, 1),
-                "% of Calling List": round(m_share, 1),
-            },
-            {
-                "Logistic Level": "LOW (<30%)",
-                "Predicted Patients": l_tot,
-                "Actually Renewed": l_ren,
-                "Actually Not Renewed": l_not,
-                "Renewal Rate %": round(l_rate, 1),
-                "% of Calling List": round(l_share, 1),
-            },
-            {
-                "Logistic Level": "TOTAL",
-                "Predicted Patients": total_calling_list,
-                "Actually Renewed": total_actual_renewed,
-                "Actually Not Renewed": total_actual_not_renewed,
-                "Renewal Rate %": round((total_actual_renewed / total_calling_list * 100), 1) if total_calling_list else 0.0,
-                "% of Calling List": 100.0 if total_calling_list else 0.0,
-            },
-        ]
+        summary_rows = []
+        for label, stats in [
+            ("HIGH (≥70%)", hs),
+            ("MODERATE (≥30% to <70%)", ms),
+            ("LOW (<30%)", ls),
+        ]:
+            summary_rows.append({
+                "Logistic Level": label,
+                "Predicted Patients": stats["predicted"],
+                "Actually Renewed": stats["renewed"],
+                "Actually Not Renewed": stats["not_renewed"],
+                "Renewal %": round(stats["renewal_pct"], 1),
+                "Not Renewal %": round(stats["not_renewal_pct"], 1),
+                "Prediction Correct": stats["correct"],
+                "Prediction Miss": stats["miss"],
+                "Prediction Correct %": round(stats["correct_pct"], 1),
+                "Prediction Miss %": round(stats["miss_pct"], 1),
+                "% of Calling List": round(stats["share"], 1),
+            })
+
+        summary_rows.append({
+            "Logistic Level": "TOTAL",
+            "Predicted Patients": total_calling_list,
+            "Actually Renewed": total_actual_renewed,
+            "Actually Not Renewed": total_actual_not_renewed,
+            "Renewal %": round(total_actual_renewed / total_calling_list * 100, 1) if total_calling_list else 0.0,
+            "Not Renewal %": round(total_actual_not_renewed / total_calling_list * 100, 1) if total_calling_list else 0.0,
+            "Prediction Correct": total_correct,
+            "Prediction Miss": total_miss,
+            "Prediction Correct %": round(overall_correct_pct, 1),
+            "Prediction Miss %": round(overall_miss_pct, 1),
+            "% of Calling List": 100.0 if total_calling_list else 0.0,
+        })
+
         st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
 
         pa_view = pa_month_df.copy()
@@ -1482,6 +1544,7 @@ with t5:
         pa_cols = [
             c for c in [
                 "Month", "Month Source", "Identifier", "Patient Name",
+                "Subscription End Date", "Renewal Status",
                 "Logistic Score", "Predicted Probability",
                 "Predicted Outcome", "Actual Outcome", "Prediction Result",
             ] if c in pa_view.columns
