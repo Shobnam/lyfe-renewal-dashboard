@@ -39,7 +39,7 @@ PENALTIES = {
     "Call Gap More Than 90 Days": 8,
     "No Completed Call": 10,
 }
-HIGH_THRESHOLD, MODERATE_THRESHOLD = 75, 60
+HIGH_THRESHOLD, MODERATE_THRESHOLD = 75, 50
 LOGISTIC_LOW_THRESHOLD = 30
 LEARNING_RATE, TRAINING_ITERATIONS, REGULARIZATION = 0.025, 2200, 0.01
 MANUAL_FINAL_WEIGHT, LOGISTIC_FINAL_WEIGHT = 0.50, 0.50
@@ -132,7 +132,6 @@ def _gh_get_file(token, repo, path, branch):
     if content_b64:
         return base64.b64decode(content_b64), sha
 
-    # Fallback for >1MB files where Contents API omits inline `content`
     if sha:
         blob_url = f"https://api.github.com/repos/{repo}/git/blobs/{sha}"
         b_resp = requests.get(blob_url, headers=_gh_headers(token), timeout=45)
@@ -459,7 +458,7 @@ def predict(df, c, m):
 
 
 def possibility(s):
-    return pd.Series(np.select([s >= HIGH_THRESHOLD, s > MODERATE_THRESHOLD], ["HIGH", "MODERATE"], default="LOW"), index=s.index)
+    return pd.Series(np.select([s >= HIGH_THRESHOLD, s >= MODERATE_THRESHOLD], ["HIGH", "MODERATE"], default="LOW"), index=s.index)
 
 
 def logistic_possibility(s):
@@ -476,17 +475,35 @@ def logistic_possibility(s):
 def logistic_label(s):
     return pd.Series(
         np.select(
-            [s >= HIGH_THRESHOLD, s > MODERATE_THRESHOLD, s >= LOGISTIC_LOW_THRESHOLD],
-            ["HIGH RENEWAL CHANCE", "MODERATE RENEWAL CHANCE", "MODERATE/LOW RENEWAL CHANCE"],
+            [s >= HIGH_THRESHOLD, s >= MODERATE_THRESHOLD, s >= LOGISTIC_LOW_THRESHOLD],
+            ["HIGH RENEWAL CHANCE", "MODERATE RENEWAL CHANCE", "LOW-MODERATE RENEWAL CHANCE"],
             default="LOW RENEWAL CHANCE",
         ),
         index=s.index,
     )
 
 
+def predicted_outcome_from_level(level_series):
+    return np.where(level_series.isin(["HIGH", "MODERATE"]), "RENEWED", "NOT RENEWED")
+
+
 def num(row, col, default=np.nan):
     v = pd.to_numeric(pd.Series([row.get(col)]), errors="coerce").iloc[0]
     return default if pd.isna(v) else v
+
+
+def _parse_excel_dates_series(raw_d):
+    dt_series = pd.to_datetime(raw_d, errors="coerce")
+    num_mask = pd.to_numeric(raw_d, errors="coerce").notna() & raw_d.astype(str).str.strip().str.match(r"^\d+(?:\.0)?$")
+    if num_mask.any():
+        excel_d = pd.to_datetime(
+            pd.to_numeric(raw_d[num_mask], errors="coerce"),
+            unit="D",
+            origin="1899-12-30",
+            errors="coerce",
+        )
+        dt_series.loc[num_mask] = excel_d
+    return dt_series
 
 
 def extract_month_year_df(df):
@@ -533,20 +550,6 @@ def assign_callers_50_50(df):
             callers.append("Unassigned")
             roles.append("UNASSIGNED")
     return pd.Series(callers, index=df.index), pd.Series(roles, index=df.index)
-
-
-def _parse_excel_dates_series(raw_d):
-    dt_series = pd.to_datetime(raw_d, errors="coerce")
-    num_mask = pd.to_numeric(raw_d, errors="coerce").notna() & raw_d.astype(str).str.strip().str.match(r"^\d+(?:\.0)?$")
-    if num_mask.any():
-        excel_d = pd.to_datetime(
-            pd.to_numeric(raw_d[num_mask], errors="coerce"),
-            unit="D",
-            origin="1899-12-30",
-            errors="coerce",
-        )
-        dt_series.loc[num_mask] = excel_d
-    return dt_series
 
 
 def build_past_renewal_maps(hist_df):
@@ -761,7 +764,7 @@ def suggested_pitch(row):
         "Ask for renewal confirmation and next-plan preference."
         if logistic >= HIGH_THRESHOLD
         else "Reinforce achieved benefits and resolve objections."
-        if logistic > MODERATE_THRESHOLD
+        if logistic >= MODERATE_THRESHOLD
         else "First understand barriers, affordability and service concerns."
     )
     return (
@@ -1086,7 +1089,7 @@ if not prediction_actual.empty:
         prediction_actual["Predicted Probability"] = logistic_possibility(hist_log_s)
     else:
         prediction_actual["Predicted Probability"] = possibility(prediction_actual["Predicted Score"])
-    prediction_actual["Predicted Outcome"] = np.where(prediction_actual["Predicted Score"] > MODERATE_THRESHOLD, "RENEWED", "NOT RENEWED")
+    prediction_actual["Predicted Outcome"] = predicted_outcome_from_level(prediction_actual["Predicted Probability"])
     prediction_actual["Actual Outcome"] = np.where(history_outcome.loc[history_known_mask].reset_index(drop=True).eq(1), "RENEWED", "NOT RENEWED")
     prediction_actual["Prediction Result"] = np.where(prediction_actual["Predicted Outcome"].eq(prediction_actual["Actual Outcome"]), "CORRECT", "MISS")
     m_col, m_src = extract_month_year_df(prediction_actual)
@@ -1452,7 +1455,7 @@ with t5:
                 "Accuracy %": round(cm_m_acc, 1),
             },
             {
-                f"{mode_tag} Level": "LOW (<30 Logistic / ≤60)",
+                f"{mode_tag} Level": "LOW (<30 Logistic / <50)",
                 "Total Calling List Predicted": len(cm_low_df),
                 "Actual Renewed": cm_l_ren,
                 "Actual Not Renewed": len(cm_low_df) - cm_l_ren,
@@ -1465,7 +1468,7 @@ with t5:
         cm_detail = cm_call.copy()
         cm_detail["Predicted Level"] = cm_detail[call_level_col]
         cm_detail["Actual Outcome"] = np.where(cm_detail["_Actual_Renewed"], "RENEWED", "NOT RENEWED")
-        cm_detail["Predicted Outcome"] = np.where(cm_detail["Predicted Level"].isin(["HIGH", "MODERATE"]), "RENEWED", "NOT RENEWED")
+        cm_detail["Predicted Outcome"] = predicted_outcome_from_level(cm_detail["Predicted Level"])
         cm_detail["Prediction Result"] = np.where(cm_detail["Predicted Outcome"].eq(cm_detail["Actual Outcome"]), "CORRECT", "MISS")
         if selected_level != "All":
             cm_detail = cm_detail[cm_detail["Predicted Level"].eq(selected_level)]
@@ -1518,7 +1521,7 @@ with t5:
         s1.metric("Caught Renewed %", f"{catch_pct:.1f}%", delta=f"{caught_renewed} / {total_actual_renewed} caught")
         s2.metric("Missed Renewed %", f"{miss_pct:.1f}%", delta=f"{missed_renewed} / {total_actual_renewed} not caught")
         s3.metric("High → Renewed", f"{h_ren} / {h_tot}", delta=f"{h_share:.1f}% of renewed")
-        s4.metric("Medium (>60%) → Renewed", f"{m_ren} / {m_tot}", delta=f"{m_share:.1f}% of renewed")
+        s4.metric("Medium → Renewed", f"{m_ren} / {m_tot}", delta=f"{m_share:.1f}% of renewed")
 
         summary_rows = [
             {
@@ -1533,7 +1536,7 @@ with t5:
                 "Level Renewal %": round(h_pct, 1),
             },
             {
-                f"{mode_tag} Level": "MEDIUM / MODERATE (>60% to <75%)",
+                f"{mode_tag} Level": "MEDIUM / MODERATE",
                 "Total Predicted": m_tot,
                 "Pred Renewed": m_pr,
                 "Pred Not Renewed": m_pnr,
@@ -1544,7 +1547,7 @@ with t5:
                 "Level Renewal %": round(m_pct, 1),
             },
             {
-                f"{mode_tag} Level": "LOW (<30 Logistic / ≤60)",
+                f"{mode_tag} Level": "LOW (<30 Logistic / <50)",
                 "Total Predicted": l_tot,
                 "Pred Renewed": l_pr,
                 "Pred Not Renewed": l_pnr,
