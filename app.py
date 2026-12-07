@@ -1378,17 +1378,28 @@ with t5:
     mode_tag = "Manual" if score_view == "Manual Only" else "Logistic" if score_view == "Logistic Only" else "Combined"
     st.subheader(f"🎯 Historical Prediction vs Actual ({mode_tag})")
 
+    invoice_renewed_keys = set()
+    for src_df in [history, current_renewed_df]:
+        if src_df is not None and not src_df.empty and "Identifier" in src_df.columns:
+            tmp_k = normalize_identifier(src_df["Identifier"])
+            has_inv = pd.Series(False, index=src_df.index)
+            for inv_col in ["Renewal Invoice Date", "Actual Renewal Date"]:
+                if inv_col in src_df.columns:
+                    has_inv = has_inv | _parse_excel_dates_series(src_df[inv_col]).notna()
+            if "Renewal Status" in src_df.columns:
+                st_ok = src_df["Renewal Status"].fillna("").astype(str).str.strip().str.upper().eq("RENEWED")
+                invoice_renewed_keys.update(tmp_k[st_ok & has_inv].dropna().astype(str))
+            elif "Renewal Outcome" in src_df.columns:
+                out_ok = pd.to_numeric(src_df["Renewal Outcome"], errors="coerce").eq(1)
+                invoice_renewed_keys.update(tmp_k[out_ok & has_inv].dropna().astype(str))
+            else:
+                invoice_renewed_keys.update(tmp_k[has_inv].dropna().astype(str))
+
     call_with_month = call_list.copy()
     c_m, c_src = extract_month_year_df(call_with_month)
     call_with_month["Month"] = c_m
     call_with_month["Month Source"] = c_src
     call_level_col = "Logistic Possibility" if score_view == "Logistic Only" else "Manual Possibility" if score_view == "Manual Only" else "Final Renewal Possibility"
-
-    renewed_keys_all = set(current_renewed_df["_Patient_Key"].dropna().astype(str))
-    hist_renewed_keys = set(
-        normalize_identifier(history.loc[history_outcome.eq(1), "Identifier"])
-    ) if (not history.empty and "Identifier" in history.columns) else set()
-    all_confirmed_renewed_keys = renewed_keys_all | hist_renewed_keys
 
     month_dt_map = {}
     for m_str in list(prediction_actual["Month"].dropna().unique()) + list(call_with_month["Month"].dropna().unique()) + [CURR_MONTH_STR]:
@@ -1406,15 +1417,9 @@ with t5:
     selected_level = f_col2.selectbox(f"📊 {mode_tag} Level", ["All", "HIGH", "MODERATE", "LOW"])
     selected_res = f_col3.selectbox("✅ Prediction Result", ["All", "CORRECT", "MISS"])
 
-    call_month_df = call_with_month.copy()
-    if selected_month != "All Months":
-        call_month_df = call_month_df[call_month_df["Month"].eq(selected_month)]
-
-    is_current_month_selected = (selected_month == CURR_MONTH_STR)
-
-    if is_current_month_selected:
-        cm_call = call_month_df.copy()
-        cm_call["_Actual_Renewed"] = cm_call["_Patient_Key"].isin(all_confirmed_renewed_keys)
+    if selected_month == CURR_MONTH_STR:
+        cm_call = call_with_month[call_with_month["Month"].eq(selected_month)].copy()
+        cm_call["_Actual_Renewed"] = cm_call["_Patient_Key"].isin(invoice_renewed_keys)
         cm_total = len(cm_call)
         cm_high_df = cm_call[cm_call[call_level_col].eq("HIGH")]
         cm_med_df = cm_call[cm_call[call_level_col].eq("MODERATE")]
@@ -1431,7 +1436,7 @@ with t5:
         overall_cm_acc = ((cm_h_ren + cm_m_ren + (len(cm_low_df) - cm_l_ren)) / cm_total * 100) if cm_total > 0 else 0.0
 
         s0, s1, s2, s3, s4 = st.columns(5)
-        s0.metric("Calling List (Current Month)", cm_total, delta=f"Actual Renewed: {cm_act_ren}")
+        s0.metric("Calling List (Current Month)", cm_total, delta=f"Invoice Renewed: {cm_act_ren}")
         s1.metric("Predicted High", len(cm_high_df), delta=f"Actual Renewed: {cm_h_ren} ({cm_h_acc:.1f}%)")
         s2.metric("Predicted Medium", len(cm_med_df), delta=f"Actual Renewed: {cm_m_ren} ({cm_m_acc:.1f}%)")
         s3.metric("Predicted Low", len(cm_low_df), delta=f"Actual Renewed: {cm_l_ren}")
