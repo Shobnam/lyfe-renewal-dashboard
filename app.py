@@ -40,7 +40,7 @@ PENALTIES = {
     "No Completed Call": 10,
 }
 HIGH_THRESHOLD, MODERATE_THRESHOLD = 75, 60
-LOGISTIC_HIGH_THRESHOLD, LOGISTIC_MODERATE_THRESHOLD = 70, 30
+LOGISTIC_HIGH_THRESHOLD, LOGISTIC_MODERATE_THRESHOLD = 75, 30
 LEARNING_RATE, TRAINING_ITERATIONS, REGULARIZATION = 0.025, 2200, 0.01
 MANUAL_FINAL_WEIGHT, LOGISTIC_FINAL_WEIGHT = 0.50, 0.50
 HIGH_VITALS_MIN = 10
@@ -1456,7 +1456,7 @@ with t4:
 
 with t5:
     st.subheader("🎯 Prediction vs Actual - Full Calling List (Logistic)")
-    st.caption("LOW: <30%  |  MODERATE: 30% to <70%  |  HIGH: ≥70%. HIGH and MODERATE are treated as predicted RENEWED; LOW is treated as predicted NOT RENEWED.")
+    st.caption("LOW: <30%  |  MODERATE: 30% to <75%  |  HIGH: ≥75%. HIGH and MODERATE are treated as predicted RENEWED; LOW is treated as predicted NOT RENEWED.")
 
     if prediction_actual.empty:
         st.info("No calling-list records found.")
@@ -1540,8 +1540,8 @@ with t5:
 
         summary_rows = []
         for label, stats in [
-            ("HIGH (≥70%)", hs),
-            ("MODERATE (≥30% to <70%)", ms),
+            ("HIGH (≥75%)", hs),
+            ("MODERATE (≥30% to <75%)", ms),
             ("LOW (<30%)", ls),
         ]:
             summary_rows.append({
