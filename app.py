@@ -1142,8 +1142,50 @@ if OUTCOME_COLUMN in prediction_actual.columns:
 else:
     _actual_numeric = pd.Series(np.nan, index=prediction_actual.index)
 
+# Calling-list month is based on the cohort date (Subscription End Date first).
+_pa_month, _pa_month_source = extract_month_year_df(prediction_actual)
+prediction_actual["Month"] = _pa_month
+prediction_actual["Month Source"] = _pa_month_source
+
+# Actual renewal must come from the historical renewal sheet as well. A renewed
+# patient may no longer be marked RENEWED in the current calling-list sheet.
+_hist_actual = history.copy()
+_hist_actual["_Patient_Key"] = normalize_identifier(
+    _hist_actual.get("Identifier", pd.Series("", index=_hist_actual.index))
+)
+_hist_renewal_month = pd.Series("", index=_hist_actual.index, dtype=str)
+for _date_col in ["Renewal Invoice Date", "Actual Renewal Date", "Next Plan Start Date"]:
+    if _date_col in _hist_actual.columns:
+        _dt = pd.to_datetime(_hist_actual[_date_col], errors="coerce")
+        _formatted = _dt.dt.strftime("%b %Y").fillna("")
+        _missing = _hist_renewal_month.eq("") & _formatted.ne("")
+        _hist_renewal_month.loc[_missing] = _formatted.loc[_missing]
+
+_hist_outcome = renewal_outcome(_hist_actual)
+_hist_actual["_Actual_Renewed"] = _hist_outcome.eq(1)
+_hist_actual["_Renewal_Month"] = _hist_renewal_month
+_hist_renewed_keys = set(
+    zip(
+        _hist_actual.loc[_hist_actual["_Actual_Renewed"], "_Patient_Key"],
+        _hist_actual.loc[_hist_actual["_Actual_Renewed"], "_Renewal_Month"],
+    )
+)
+
+prediction_actual["_Patient_Key"] = normalize_identifier(
+    prediction_actual.get("Identifier", pd.Series("", index=prediction_actual.index))
+)
+_history_month_renewed = pd.Series(
+    [
+        (patient_key, month_value) in _hist_renewed_keys
+        for patient_key, month_value in zip(
+            prediction_actual["_Patient_Key"], prediction_actual["Month"]
+        )
+    ],
+    index=prediction_actual.index,
+)
+
 prediction_actual["Actual Outcome"] = np.where(
-    _actual_status.eq("RENEWED") | _actual_numeric.eq(1),
+    _actual_status.eq("RENEWED") | _actual_numeric.eq(1) | _history_month_renewed,
     "RENEWED",
     "NOT RENEWED",
 )
@@ -1152,9 +1194,6 @@ prediction_actual["Prediction Result"] = np.where(
     "CORRECT",
     "MISS",
 )
-_pa_month, _pa_month_source = extract_month_year_df(prediction_actual)
-prediction_actual["Month"] = _pa_month
-prediction_actual["Month Source"] = _pa_month_source
 
 assigned_callers, assigned_roles = assign_callers_50_50(scored)
 scored["Caller"] = assigned_callers
