@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
+import streamlit.components.v1 as components
 
 st.set_page_config(page_title="Lyfe Renewal Intelligence", page_icon="🩺", layout="wide")
 st.title("🩺 Lyfe Renewal Intelligence")
@@ -624,7 +625,6 @@ def compute_days_since_plan_end(df, ref_date_str):
 
     if "Days to / Since Plan Expiry" in df.columns:
         exp_num = pd.to_numeric(df["Days to / Since Plan Expiry"], errors="coerce")
-        # Positive "days since expiry" fallback when Subscription End Date is missing
         days_past = days_past.fillna(exp_num)
 
     return days_past
@@ -1538,7 +1538,51 @@ with t7:
         bcc = st.text_input("BCC", value=DEFAULT_REPORT_BCC)
         reason_form_url = st.text_input("Reason Form URL", value=DEFAULT_REASON_FORM_URL)
         subject = st.text_input("Subject", value=f"Lyfe Renewal Intelligence Report - {TODAY}")
-        send_btn = st.form_submit_button("Send Email")
+
+        b1, b2 = st.columns([1, 1])
+        preview_btn = b1.form_submit_button("📄 Generate Report (Preview)")
+        send_btn = b2.form_submit_button("✉️ Send Email")
+
+    if preview_btn:
+        renewed_cnt = int(is_renewed.sum())
+        xl_data = renewal_report_excel(call_list, current_renewed_df, pending)
+        html_txt = build_report_html(
+            call_df=call_list,
+            pending_df=pending,
+            renewed_count=renewed_cnt,
+            reason_form_url=reason_form_url,
+        )
+        attachment_name = f"Lyfe_Renewal_Report_{TODAY}.xlsx"
+
+        st.session_state["email_preview"] = {
+            "sender": sender.strip(),
+            "to": recipients.strip(),
+            "cc": cc.strip(),
+            "bcc": bcc.strip(),
+            "subject": subject.strip(),
+            "html": html_txt,
+            "xl_data": xl_data,
+            "attachment_name": attachment_name,
+        }
+
+    if st.session_state.get("email_preview"):
+        pv = st.session_state["email_preview"]
+        st.markdown("### 👀 Email Preview")
+        st.markdown(
+            f"**From:** `{pv['sender']}`  \n"
+            f"**To:** `{pv['to']}`  \n"
+            f"**CC:** `{pv['cc'] or '—'}`  \n"
+            f"**BCC:** `{pv['bcc'] or '—'}`  \n"
+            f"**Subject:** {pv['subject']}  \n"
+            f"**Attachment:** `{pv['attachment_name']}`"
+        )
+        st.download_button(
+            "⬇️ Download Attached Excel (Preview)",
+            data=pv["xl_data"],
+            file_name=pv["attachment_name"],
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+        components.html(pv["html"], height=650, scrolling=True)
 
     if send_btn:
         to_list = parse_email_list(recipients)
@@ -1554,7 +1598,12 @@ with t7:
         else:
             try:
                 xl_data = renewal_report_excel(call_list, current_renewed_df, pending)
-                html_txt = build_report_html(call_df=call_list, pending_df=pending, renewed_count=renewed_cnt, reason_form_url=reason_form_url)
+                html_txt = build_report_html(
+                    call_df=call_list,
+                    pending_df=pending,
+                    renewed_count=renewed_cnt,
+                    reason_form_url=reason_form_url,
+                )
                 msg = create_report_email(
                     sender=sender.strip(),
                     recipients=to_list,
