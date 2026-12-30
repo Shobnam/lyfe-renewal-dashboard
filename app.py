@@ -603,6 +603,64 @@ def build_past_renewal_maps(hist_df):
     return counts_map, dates_map
 
 
+def build_current_month_renewed_from_history(history_df, current_renewed_df, ref_date_str):
+    """Pull current-month renewals directly from Historical_Renewed_2026 (deduplicated with any current sheet renewals)."""
+    ref_ts = pd.to_datetime(ref_date_str, errors="coerce")
+    if pd.isna(ref_ts):
+        ref_ts = pd.Timestamp.today().normalize()
+    target_ym = ref_ts.strftime("%Y-%m")
+
+    hist_rows = pd.DataFrame()
+    if history_df is not None and not history_df.empty:
+        h = clean_df(history_df)
+        id_col = next(
+            (c for c in ["Identifier", "Patient ID", "Patient Id", "PatientIdentifier"] if c in h.columns),
+            None,
+        )
+        h["_Patient_Key"] = normalize_identifier(h[id_col]) if id_col else pd.Series("", index=h.index)
+
+        confirmed = pd.Series(True, index=h.index)
+        status_col = next(
+            (c for c in ["Renewal Status", "Renewal Outcome Label", "Status"] if c in h.columns),
+            None,
+        )
+        if status_col:
+            st_upper = h[status_col].astype(str).str.strip().str.upper()
+            confirmed = confirmed & st_upper.isin(["RENEWED", "RENEWAL DONE", "COMPLETED"])
+        if "Renewal Outcome" in h.columns:
+            num_out = pd.to_numeric(h["Renewal Outcome"], errors="coerce")
+            confirmed = confirmed & (num_out.eq(1) | (num_out.isna() if status_col else False))
+
+        renewal_date_cols = [
+            c for c in ["Actual Renewal Date", "Renewal Invoice Date", "Next Plan Start Date"] if c in h.columns
+        ]
+        parsed_dt = pd.Series(pd.NaT, index=h.index, dtype="datetime64[ns]")
+        for dc in renewal_date_cols:
+            parsed_dt = parsed_dt.fillna(_parse_excel_dates_series(h[dc]))
+
+        in_curr_month = parsed_dt.dt.strftime("%Y-%m").eq(target_ym)
+        h = h[confirmed & in_curr_month].copy()
+        if not h.empty:
+            h["_Renewal_Dt"] = parsed_dt.loc[h.index]
+            h = h.sort_values("_Renewal_Dt", ascending=False)
+            non_empty_keys = h["_Patient_Key"].ne("")
+            h_dedup = pd.concat([
+                h[non_empty_keys].drop_duplicates(subset=["_Patient_Key"], keep="first"),
+                h[~non_empty_keys],
+            ], ignore_index=True)
+            hist_rows = h_dedup.drop(columns=["_Renewal_Dt"], errors="ignore")
+
+    curr_rows = current_renewed_df.copy() if current_renewed_df is not None else pd.DataFrame()
+    if hist_rows.empty:
+        return curr_rows
+    if curr_rows.empty:
+        return hist_rows
+
+    hist_keys = set(hist_rows["_Patient_Key"].dropna().astype(str)) - {""}
+    curr_extra = curr_rows[~curr_rows["_Patient_Key"].astype(str).isin(hist_keys)] if "_Patient_Key" in curr_rows.columns else curr_rows
+    return pd.concat([hist_rows, curr_extra], ignore_index=True)
+
+
 def format_past_renewal_details(row):
     cnt = int(round(num(row, "Past Renewals Count", 0)))
     dts = str(row.get("Past Renewal Dates", "") or "").strip()
@@ -1238,7 +1296,7 @@ fallback = sum(scored[c].fillna("").astype(str).str.upper().eq("COMPLETED").asty
 scored["Renewal Calls Completed Count"] = sys.fillna(fallback).fillna(0).astype(int)
 
 is_renewed = scored["Renewal Status"].fillna("").astype(str).str.upper().eq("RENEWED") if "Renewal Status" in scored.columns else pd.Series(False, index=scored.index)
-current_renewed_df = scored[is_renewed].copy()
+current_renewed_df = build_current_month_renewed_from_history(history, scored[is_renewed].copy(), TODAY)
 eligible = scored[~is_renewed].copy()
 received = eligible[eligible["Reason"].ne("")].copy()
 call_list = eligible[eligible["Reason"].eq("")].copy()
@@ -1666,7 +1724,7 @@ with t7:
         send_btn = b2.form_submit_button("✉️ Send Email")
 
     if preview_btn:
-        renewed_cnt = int(is_renewed.sum())
+        renewed_cnt = count_unique_ids(current_renewed_df)
         xl_data = renewal_report_excel(report_df, current_renewed_df, report_pending_df)
         html_txt = build_report_html(
             call_df=report_df,
@@ -1710,7 +1768,7 @@ with t7:
         to_list = parse_email_list(recipients)
         cc_list = parse_email_list(cc)
         bcc_list = parse_email_list(bcc)
-        renewed_cnt = int(is_renewed.sum())
+        renewed_cnt = count_unique_ids(current_renewed_df)
         if not api_key.strip():
             st.error("SendGrid API key missing.")
         elif not is_valid_email(sender):
