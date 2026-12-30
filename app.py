@@ -1068,7 +1068,7 @@ def _df_to_html_table(summary_df, col1_name):
     )
 
 
-def renewal_report_excel(call_df, current_renewed_df, pending_df):
+def renewal_report_excel(call_df, pending_df):
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         call_out = call_df.drop(columns=["_Patient_Key"], errors="ignore").copy()
@@ -1085,7 +1085,6 @@ def renewal_report_excel(call_df, current_renewed_df, pending_df):
         call_out = call_out[front_cols + rest_cols]
 
         call_out.to_excel(writer, sheet_name="Calling List", index=False)
-        current_renewed_df.drop(columns=["_Patient_Key"], errors="ignore").to_excel(writer, sheet_name="Current Month Renewed", index=False)
         pending_df.drop(columns=["_Patient_Key"], errors="ignore").to_excel(writer, sheet_name="Reason Pending", index=False)
         for ws in writer.book.worksheets:
             ws.freeze_panes = "A2"
@@ -1112,7 +1111,7 @@ def build_report_html(call_df, pending_df, renewed_count, reason_form_url=""):
     {hc_table}
     <p style='margin-top:16px'><b>Action required:</b> {len(pending_df)} patient(s) have at least 3 completed renewal calls and no non-renewal reason.</p>
     {form_block}
-    <p style='color:#4b5563'>The attached Excel contains Calling List, Current Month Renewed, and Reason Pending sheets.</p>
+    <p style='color:#4b5563'>The attached Excel contains Calling List and Reason Pending sheets.</p>
     <p style='margin-bottom:0'>Regards,<br><b>Lyfe Renewal Intelligence</b></p></div></body></html>"""
 
 
@@ -1725,7 +1724,7 @@ with t7:
 
     if preview_btn:
         renewed_cnt = count_unique_ids(current_renewed_df)
-        xl_data = renewal_report_excel(report_df, current_renewed_df, report_pending_df)
+        xl_data = renewal_report_excel(report_df, report_pending_df)
         html_txt = build_report_html(
             call_df=report_df,
             pending_df=report_pending_df,
@@ -1777,7 +1776,7 @@ with t7:
             st.error("Invalid recipient email.")
         else:
             try:
-                xl_data = renewal_report_excel(report_df, current_renewed_df, report_pending_df)
+                xl_data = renewal_report_excel(report_df, report_pending_df)
                 html_txt = build_report_html(
                     call_df=report_df,
                     pending_df=report_pending_df,
