@@ -602,6 +602,50 @@ def build_past_renewal_maps(hist_df):
     return counts_map, dates_map
 
 
+def format_past_renewal_details(row):
+    cnt = int(round(num(row, "Past Renewals Count", 0)))
+    dts = str(row.get("Past Renewal Dates", "") or "").strip()
+    if cnt <= 0:
+        return "No past renewals"
+    return f"{cnt}x ({dts})" if dts else f"{cnt}x"
+
+
+def compute_days_since_plan_end(df, ref_date_str):
+    ref_ts = pd.to_datetime(ref_date_str, errors="coerce")
+    if pd.isna(ref_ts):
+        ref_ts = pd.Timestamp.today().normalize()
+    else:
+        ref_ts = ref_ts.normalize()
+
+    days_past = pd.Series(np.nan, index=df.index, dtype=float)
+    if "Subscription End Date" in df.columns:
+        end_dt = pd.to_datetime(df["Subscription End Date"], errors="coerce").dt.normalize()
+        days_past = (ref_ts - end_dt).dt.days.astype(float)
+
+    if "Days to / Since Plan Expiry" in df.columns:
+        exp_num = pd.to_numeric(df["Days to / Since Plan Expiry"], errors="coerce")
+        # Positive "days since expiry" fallback when Subscription End Date is missing
+        days_past = days_past.fillna(exp_num)
+
+    return days_past
+
+
+def count_unique_ids(df_sub):
+    if df_sub is None or df_sub.empty:
+        return 0
+    if "_Patient_Key" in df_sub.columns:
+        keys = df_sub["_Patient_Key"].fillna("").astype(str).str.strip()
+        non_empty = keys[keys.ne("")]
+        empty_cnt = int(keys.eq("").sum())
+        return int(non_empty.nunique()) + empty_cnt
+    if "Identifier" in df_sub.columns:
+        keys = normalize_identifier(df_sub["Identifier"])
+        non_empty = keys[keys.ne("")]
+        empty_cnt = int(keys.eq("").sum())
+        return int(non_empty.nunique()) + empty_cnt
+    return int(len(df_sub))
+
+
 def positive_highlights(row):
     parts = []
     past_cnt = int(round(num(row, "Past Renewals Count", 0)))
@@ -1095,6 +1139,8 @@ scored["Caller Role"] = assigned_roles
 scored["_Patient_Key"] = normalize_identifier(scored.get("Identifier", pd.Series("", index=scored.index)))
 scored["Past Renewals Count"] = scored["_Patient_Key"].map(lambda k: int(past_counts_map.get(k, 0))).astype(int)
 scored["Past Renewal Dates"] = scored["_Patient_Key"].map(lambda k: str(past_dates_map.get(k, "") or "")).astype(str)
+scored["Past Renewal Details"] = scored.apply(format_past_renewal_details, axis=1)
+scored["Days Since Plan End"] = compute_days_since_plan_end(scored, TODAY)
 scored["Positive Highlights"] = scored.apply(positive_highlights, axis=1)
 scored["Risk Factors"] = scored.apply(risk_factors, axis=1)
 scored["Suggested Renewal Pitch"] = scored.apply(suggested_pitch, axis=1)
@@ -1157,27 +1203,28 @@ if sel_hc and "HC Name" in filtered.columns:
 if sel_lcm and "LCM Name" in filtered.columns:
     filtered = filtered[filtered["LCM Name"].fillna("").astype(str).str.strip().isin(sel_lcm)]
 
-if (sel_hc or sel_lcm) and not history.empty:
-    hist_sub = history.copy()
-    cond = pd.Series(False, index=hist_sub.index)
-    if sel_hc and "HC Name" in hist_sub.columns:
-        cond = cond | hist_sub["HC Name"].fillna("").astype(str).str.strip().isin(sel_hc)
-    if sel_lcm and "LCM Name" in hist_sub.columns:
-        cond = cond | hist_sub["LCM Name"].fillna("").astype(str).str.strip().isin(sel_lcm)
-    past_matches = hist_sub[cond]
-    with st.expander(f"🕒 Past Renewal History ({HISTORY_SHEET}) for Selected HC/LCM ({len(past_matches)} records)", expanded=True):
-        if past_matches.empty:
-            st.info("No past renewal history found for the selected HC/LCM.")
-        else:
-            st.dataframe(past_matches, use_container_width=True, hide_index=True)
+# Call summary metrics (unique IDs based on active filters)
+call_cnt_col = pd.to_numeric(filtered.get("Renewal Calls Completed Count", 0), errors="coerce").fillna(0)
+reason_txt_col = filtered.get("Reason", pd.Series("", index=filtered.index)).fillna("").astype(str).str.strip()
 
 m = st.columns(6)
-m[0].metric("Call List", len(filtered))
-m[1].metric("Manual High", int(filtered["Manual Possibility"].eq("HIGH").sum()))
-m[2].metric("Logistic High", int(filtered["Logistic Possibility"].eq("HIGH").sum()))
-m[3].metric("Active High", int(filtered["Final Renewal Possibility"].eq("HIGH").sum()))
-m[4].metric("Escalation", int(filtered["Escalation Status"].eq("Escalation").sum()))
-m[5].metric("No Escalation", int(filtered["Escalation Status"].eq("No Escalation").sum()))
+m[0].metric("Call List", count_unique_ids(filtered))
+m[1].metric("0 Renewal Calls", count_unique_ids(filtered[call_cnt_col.eq(0)]))
+m[2].metric("1 Renewal Call", count_unique_ids(filtered[call_cnt_col.eq(1)]))
+m[3].metric("2 Renewal Calls", count_unique_ids(filtered[call_cnt_col.eq(2)]))
+m[4].metric("3 Renewal Calls", count_unique_ids(filtered[call_cnt_col.eq(3)]))
+m[5].metric("3 Calls - Reason Pending", count_unique_ids(filtered[call_cnt_col.ge(3) & reason_txt_col.eq("")]))
+
+# Overdue plan-end call-gap counts below metrics row
+days_past_end = pd.to_numeric(filtered.get("Days Since Plan End", np.nan), errors="coerce")
+overdue_7d_0 = filtered[days_past_end.ge(7) & call_cnt_col.eq(0)]
+overdue_15d_lt2 = filtered[days_past_end.ge(15) & call_cnt_col.lt(2)]
+overdue_30d_lt3 = filtered[days_past_end.ge(30) & call_cnt_col.lt(3)]
+
+o_cols = st.columns(3)
+o_cols[0].metric("Plan End +7d (0 Calls)", count_unique_ids(overdue_7d_0))
+o_cols[1].metric("Plan End +15d (< 2 Calls)", count_unique_ids(overdue_15d_lt2))
+o_cols[2].metric("Plan End +30d (< 3 Calls)", count_unique_ids(overdue_30d_lt3))
 
 t1, t2, t3, t4, t5, t6, t7 = st.tabs([
     "📞 Renewal Call List", "⏳ Reason Pending", "👤 Patient Drill-down",
@@ -1185,10 +1232,22 @@ t1, t2, t3, t4, t5, t6, t7 = st.tabs([
 ])
 
 with t1:
-    st.dataframe(filtered.sort_values("Final Renewal Score", ascending=False), use_container_width=True, hide_index=True, height=620)
+    call_display_df = filtered.sort_values("Final Renewal Score", ascending=False).copy()
+    if "Past Renewal Details" in call_display_df.columns:
+        preferred_front = [
+            c for c in [
+                "Identifier", "Patient Name", "Email", "Past Renewal Details",
+                "Subscription Start Date", "Subscription End Date", "Days Remaining", "Source",
+                "Current Plan Name", "Current Plan Duration", "Current Plan Price",
+                "Current Plan Status", "Current Plan Pause Count",
+            ] if c in call_display_df.columns
+        ]
+        rest_cols = [c for c in call_display_df.columns if c not in preferred_front]
+        call_display_df = call_display_df[preferred_front + rest_cols]
+    st.dataframe(call_display_df, use_container_width=True, hide_index=True, height=620)
     st.download_button(
         "Download CSV",
-        filtered.drop(columns=["_Patient_Key"], errors="ignore").to_csv(index=False).encode("utf-8-sig"),
+        call_display_df.drop(columns=["_Patient_Key"], errors="ignore").to_csv(index=False).encode("utf-8-sig"),
         "renewal_call_list.csv",
     )
 
@@ -1253,10 +1312,10 @@ with t3:
         detail_sections = {
             "📅 Plan & Renewal": [
                 "Source", "Email", "Caller", "Caller Role", "HC Name", "LCM Name",
-                "Past Renewals Count", "Past Renewal Dates",
+                "Past Renewals Count", "Past Renewal Dates", "Past Renewal Details",
                 "Current Plan Name", "Current Plan Duration",
                 "Subscription Start Date", "Subscription End Date", "Days Remaining",
-                "Days to / Since Plan Expiry", "Renewal Status", "Actual Renewal Date",
+                "Days to / Since Plan Expiry", "Days Since Plan End", "Renewal Status", "Actual Renewal Date",
                 "Renewal Invoice Date", "Next Plan Name", "Next Plan Start Date", "Next Plan End Date",
                 "System Renewal Calls Scheduled", "System Renewal Calls Completed",
                 "System Renewal Calls Remaining", "System Renewal Follow Up Status",
