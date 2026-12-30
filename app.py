@@ -1013,7 +1013,20 @@ def _df_to_html_table(summary_df, col1_name):
 def renewal_report_excel(call_df, current_renewed_df, pending_df):
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        call_df.drop(columns=["_Patient_Key"], errors="ignore").to_excel(writer, sheet_name="Calling List", index=False)
+        call_out = call_df.drop(columns=["_Patient_Key"], errors="ignore").copy()
+        if "Caller" not in call_out.columns:
+            call_out.insert(0, "Caller", "")
+        front_cols = [
+            c for c in [
+                "Identifier", "Patient Name", "Email", "Caller", "Caller Role",
+                "Past Renewal Details", "Subscription Start Date", "Subscription End Date",
+                "Days Remaining", "Source", "HC Name", "LCM Name",
+            ] if c in call_out.columns
+        ]
+        rest_cols = [c for c in call_out.columns if c not in front_cols]
+        call_out = call_out[front_cols + rest_cols]
+
+        call_out.to_excel(writer, sheet_name="Calling List", index=False)
         current_renewed_df.drop(columns=["_Patient_Key"], errors="ignore").to_excel(writer, sheet_name="Current Month Renewed", index=False)
         pending_df.drop(columns=["_Patient_Key"], errors="ignore").to_excel(writer, sheet_name="Reason Pending", index=False)
         for ws in writer.book.worksheets:
@@ -1238,13 +1251,12 @@ pending["Escalation Status"] = np.where(pending["_Patient_Key"].isin(keys), "Esc
 
 st.markdown("### 🔎 Call List Filters")
 filtered = call_list.copy()
-boxes = st.columns(7)
+boxes = st.columns(6)
 for box, (col, label) in zip(
-    boxes[:6],
+    boxes[:5],
     [
         ("Source", "📌 Source"),
         ("Escalation Status", "🚨 Escalation"),
-        ("Caller", "📞 Caller"),
         ("Manual Possibility", "Manual Level"),
         ("Logistic Possibility", "Logistic Level"),
         ("Final Renewal Possibility", "Active/Final Level"),
@@ -1254,14 +1266,14 @@ for box, (col, label) in zip(
     sel = box.multiselect(label, opts)
     if sel:
         filtered = filtered[filtered[col].astype(str).isin(sel)]
-q = boxes[6].text_input("Identifier / Name").lower().strip()
+q = boxes[5].text_input("Identifier / Name").lower().strip()
 if q:
     filtered = filtered[
         filtered.get("Identifier", "").astype(str).str.lower().str.contains(q, regex=False)
         | filtered.get("Patient Name", "").astype(str).str.lower().str.contains(q, regex=False)
     ]
 
-hc_lcm_cols = st.columns(2)
+hc_lcm_cols = st.columns(3)
 sel_hc = hc_lcm_cols[0].multiselect(
     "🩺 HC Name Filter",
     sorted(call_list["HC Name"].dropna().astype(str).str.strip().replace("", np.nan).dropna().unique()) if "HC Name" in call_list.columns else [],
@@ -1270,10 +1282,42 @@ sel_lcm = hc_lcm_cols[1].multiselect(
     "📋 LCM Name Filter",
     sorted(call_list["LCM Name"].dropna().astype(str).str.strip().replace("", np.nan).dropna().unique()) if "LCM Name" in call_list.columns else [],
 )
+sel_caller = hc_lcm_cols[2].multiselect(
+    "📞 Caller Filter",
+    sorted(call_list["Caller"].dropna().astype(str).str.strip().replace("", np.nan).dropna().unique()) if "Caller" in call_list.columns else [],
+)
 if sel_hc and "HC Name" in filtered.columns:
     filtered = filtered[filtered["HC Name"].fillna("").astype(str).str.strip().isin(sel_hc)]
 if sel_lcm and "LCM Name" in filtered.columns:
     filtered = filtered[filtered["LCM Name"].fillna("").astype(str).str.strip().isin(sel_lcm)]
+if sel_caller and "Caller" in filtered.columns:
+    filtered = filtered[filtered["Caller"].fillna("").astype(str).str.strip().isin(sel_caller)]
+
+# Call / overdue bucket filter (for selected HC/LCM/Caller)
+call_cnt_base = pd.to_numeric(filtered.get("Renewal Calls Completed Count", 0), errors="coerce").fillna(0)
+reason_txt_base = filtered.get("Reason", pd.Series("", index=filtered.index)).fillna("").astype(str).str.strip()
+days_past_base = pd.to_numeric(filtered.get("Days Since Plan End", np.nan), errors="coerce")
+
+bucket_masks = {
+    "0 Renewal Calls": call_cnt_base.eq(0),
+    "1 Renewal Call": call_cnt_base.eq(1),
+    "2 Renewal Calls": call_cnt_base.eq(2),
+    "3 Renewal Calls": call_cnt_base.eq(3),
+    "3+ Calls - Reason Pending": call_cnt_base.ge(3) & reason_txt_base.eq(""),
+    "Plan End +7d (0 Calls)": days_past_base.ge(7) & call_cnt_base.eq(0),
+    "Plan End +15d (< 2 Calls)": days_past_base.ge(15) & call_cnt_base.lt(2),
+    "Plan End +30d (< 3 Calls)": days_past_base.ge(30) & call_cnt_base.lt(3),
+}
+
+sel_buckets = st.multiselect(
+    "📞 Call / Overdue Filter (0, 1, 2, 3 Calls, Reason Pending, +7d/+15d/+30d)",
+    list(bucket_masks.keys()),
+)
+if sel_buckets:
+    combined_mask = pd.Series(False, index=filtered.index)
+    for b in sel_buckets:
+        combined_mask = combined_mask | bucket_masks[b]
+    filtered = filtered[combined_mask].copy()
 
 # Call summary metrics (unique IDs based on active filters)
 call_cnt_col = pd.to_numeric(filtered.get("Renewal Calls Completed Count", 0), errors="coerce").fillna(0)
@@ -1308,10 +1352,10 @@ with t1:
     if "Past Renewal Details" in call_display_df.columns:
         preferred_front = [
             c for c in [
-                "Identifier", "Patient Name", "Email", "Past Renewal Details",
-                "Subscription Start Date", "Subscription End Date", "Days Remaining", "Source",
-                "Current Plan Name", "Current Plan Duration", "Current Plan Price",
-                "Current Plan Status", "Current Plan Pause Count",
+                "Identifier", "Patient Name", "Email", "Caller", "Caller Role",
+                "Past Renewal Details", "Subscription Start Date", "Subscription End Date",
+                "Days Remaining", "Source", "Current Plan Name", "Current Plan Duration",
+                "Current Plan Price", "Current Plan Status", "Current Plan Pause Count",
             ] if c in call_display_df.columns
         ]
         rest_cols = [c for c in call_display_df.columns if c not in preferred_front]
